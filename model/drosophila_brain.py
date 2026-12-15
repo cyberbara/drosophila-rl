@@ -352,7 +352,6 @@ class DrosophilaBrain(nn.Module):
         drive=None  -> чтение «живой» памяти с Hebbian-обновлением (онлайн);
         drive!=None -> точный пересчёт по сохранённому состоянию (обучение).
         """
-        vision_feat = self.optic_lobe(obs["vision"])
         olf = obs["olfaction"]
         if drive is None:
             if modulator is None:
@@ -362,26 +361,11 @@ class DrosophilaBrain(nn.Module):
             memory_feat, _ = self.mushroom_bodies(olf, modulator)
         else:
             memory_feat = self.mushroom_bodies.forward_with_memory(olf, drive)
-        proprio_feat = self.proprio_proj(obs["proprioception"])
 
-        # Латерализация: (c_left - c_right, c_left + c_right, градиент).
-        # Разность кодирует азимут на источник, сумма — близость к нему.
-        # Каналы приводятся к сопоставимому масштабу: разность концентраций
-        # по величине ~0.1, темп-градиент — ~1.0, и без выравнивания
-        # масштабов сигнал азимута тонет в шуме градиента.
-        c_left = olf[..., 0:1]
-        c_right = olf[..., 1:2]
-        lat_feat = self.lateralization(
-            torch.cat(
-                [
-                    (c_left - c_right) * OLF_ASYM_GAIN,
-                    (c_left + c_right) * OLF_LEVEL_GAIN,
-                    olf[..., 2:3],
-                ],
-                dim=-1,
-            )
+        return self._assemble_features(
+            obs,
+            memory_feat=memory_feat,
         )
-        return torch.cat([vision_feat, memory_feat, proprio_feat, lat_feat], dim=-1)
 
     def forward(
         self,
@@ -446,17 +430,16 @@ class DrosophilaBrain(nn.Module):
 
         Returns: action, log_prob, value, hidden, mu, drive
         """
+        # ВАЖНО: сбор признаков обязан идти ТЕМ ЖЕ кодом, что и пересчёт
+        # в PPO (features() -> forward_with_memory). Иначе сеть получает на
+        # обучении другой вход, чем на сборе траектории, и отношение
+        # вероятностей ratio != 1 даже при неизменённых весах.
+        # Поэтому латерализация и сборка признаков вынесены в общий
+        # метод _assemble_features().
         memory_feat, drive = self.mushroom_bodies(obs["olfaction"], modulator)
-        vision_feat = self.optic_lobe(obs["vision"])
-        proprio_feat = self.proprio_proj(obs["proprioception"])
-        olf = obs["olfaction"]
-        c_left = olf[..., 0:1]
-        c_right = olf[..., 1:2]
-        lat_feat = self.lateralization(
-            torch.cat([c_left - c_right, c_left + c_right, olf[..., 2:3]], dim=-1)
-        )
-        features = torch.cat(
-            [vision_feat, memory_feat, proprio_feat, lat_feat], dim=-1
+        features = self._assemble_features(
+            obs,
+            memory_feat=memory_feat,
         )
         mu, log_std, value, hidden = self.central_complex(features, hidden)
 
@@ -466,3 +449,36 @@ class DrosophilaBrain(nn.Module):
             action = DrosophilaBrain.distribution(mu, log_std).sample()
         log_prob, _ = DrosophilaBrain.evaluate_actions(mu, log_std, action)
         return action, log_prob, value, hidden, mu, drive
+
+    def _assemble_features(
+        self,
+        obs: Dict[str, torch.Tensor],
+        memory_feat: torch.Tensor,
+    ) -> torch.Tensor:
+        """Единая сборка признаков центрального комплекса.
+
+        Используется и при сборе траектории (act), и при пересчёте
+        (features) — чтобы вход сети был идентичен в обоих случаях.
+        """
+        vision_feat = self.optic_lobe(obs["vision"])
+        proprio_feat = self.proprio_proj(obs["proprioception"])
+        olf = obs["olfaction"]
+
+        # Латерализация: (c_left - c_right, c_left + c_right, градиент).
+        # Разность кодирует азимут на источник, сумма — близость к нему.
+        # Каналы приводятся к сопоставимому масштабу: разность концентраций
+        # по величине ~0.1, темп-градиент — ~1.0, и без выравнивания
+        # масштабов сигнал азимута тонет в шуме градиента.
+        c_left = olf[..., 0:1]
+        c_right = olf[..., 1:2]
+        lat_feat = self.lateralization(
+            torch.cat(
+                [
+                    (c_left - c_right) * OLF_ASYM_GAIN,
+                    (c_left + c_right) * OLF_LEVEL_GAIN,
+                    olf[..., 2:3],
+                ],
+                dim=-1,
+            )
+        )
+        return torch.cat([vision_feat, memory_feat, proprio_feat, lat_feat], dim=-1)
