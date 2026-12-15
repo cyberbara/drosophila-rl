@@ -22,3 +22,8 @@ preview/test.mp4
 preview/preview_sample.mp4
 preview/*.png
 *.mp4.tmp
+
+# временные файлы превью
+preview/flight_not_good.mp4
+preview/*.png
+preview/test.mp4
