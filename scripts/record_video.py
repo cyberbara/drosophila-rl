@@ -106,6 +106,14 @@ FONT = {
 
 def draw_text(img: np.ndarray, lines, x: int, y: int) -> None:
     """Текст (bitmap 5x7) с тёмной обводкой — читается на любом фоне."""
+    # Тёмная полупрозрачная подложка: на освещённой стене белый текст с
+    # обводкой терялся, цифры HUD было не разобрать.
+    panel_h = 9 * len(lines) + 8
+    panel_w = 6 * max((len(ch) for ch in lines), default=0) + 8
+    region = img[y : y + panel_h, x : x + panel_w].astype(np.float32)
+    region *= 0.35
+    img[y : y + panel_h, x : x + panel_w] = region.astype(np.uint8)
+
     for dx, dy, color in ((-1, -1, (25, 25, 25)), (1, 1, (25, 25, 25)),
                           (0, 0, (255, 255, 255))):
         cy = y + dy
