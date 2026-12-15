@@ -411,12 +411,25 @@ def train(args: argparse.Namespace) -> None:
     hidden = brain.initial_hidden(1, device=device)
     prev_reward = 0.0
 
+    # Продолжение обучения с чекпоинта: подхватываем веса сети и состояние
+    # оптимизатора. best_return переносим, иначе новое обучение с нуля
+    # затёрло бы лучший результат предыдущего прогона.
+    resume_best: Optional[float] = None
+    if args.resume:
+        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+        brain.load_state_dict(ckpt["model_state_dict"])
+        if "optimizer_state_dict" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        brain.reset_episode()
+        resume_best = float(ckpt.get("best_return", -float("inf")))
+        print(f"[train] продолжение с {args.resume} (best_return={resume_best})")
+
     ep_returns: List[float] = []
     ep_lengths: List[int] = []
     cur_return = 0.0
     cur_len = 0
     total_steps = 0
-    best_return = -float("inf")
+    best_return = resume_best if resume_best is not None else -float("inf")
     update = 0
     t_start = time.time()
     log_file = open(log_path, "a", encoding="utf-8")
@@ -600,6 +613,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--render-mode", type=str, default="none",
                         choices=["none", "human"])
     parser.add_argument("--out-dir", type=str, default=".")
+    parser.add_argument("--resume", type=str, default="",
+                        help="путь к чекпоинту: продолжить обучение с него "
+                             "(веса сети и оптимизатора)")
     parser.add_argument("--log-interval", type=int, default=10)
     return parser
 
