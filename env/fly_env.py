@@ -100,6 +100,10 @@ APPROACH_COEF = 6.0    # вес награды за сокращение дис�
 # Зависание при этом не становится выгодным: набранная скорость к цели
 # (SPEED_COEF) на порядок больше, и она обнуляется, если муха стоит.
 HEADING_COEF = 0.03
+# Вес сенсомоторного подкрепления «запах → руль»: награда за рыск в ту
+# сторону, где концентрация запаха выше. Это прямой сигнал за связь,
+# которую PPO иначе не находит через длинную цепочку последствий.
+LATERAL_COEF = 0.05
 VELOCITY_COEF = 0.02   # вес награды за совпадение направления движения с курсом
 # Вес награды за САМУ скорость в направлении цели (м/с). Это главный
 # сигнал «лететь к цели»: без него выгодно навести нос и зависнуть.
@@ -693,6 +697,26 @@ class DrosophilaFlyEnv(gym.Env):
         heading = self._heading_alignment(new_pos, new_quat)
         reward += HEADING_COEF * heading
 
+        # Сенсомоторное подкрепление «запах → руль».
+        #
+        # Награда за курс (HEADING_COEF) даёт связь между результатом и
+        # действием только через длинную цепочку «повернул → полетел
+        # быстрее → ближе → бонус». По распределению наград такой градиент
+        # слишком слаб, чтобы PPO его нашёл: у политики курс почти как у
+        # случайной (см. scripts/analyze_flight.py).
+        #
+        # Этот член даёт ПРЯМОЙ сигнал за ту связь, которую сеть вообще
+        # не выучила: рыск должен идти в ту сторону, где концентрация
+        # запаха выше. Используются только данные собственных усиков мухи,
+        # никакой информации о положении цели.
+        #
+        # Знак согласован со средой: c_left > c_right означает, что источник
+        # слева, и доворачивать нужно влево (положительное рыскание).
+        # Проверяется скриптом scripts/check_lateralization.py.
+        smell_asym = self._odor_asymmetry(new_pos, new_quat)
+        if abs(smell_asym) > 1e-4:
+            reward += LATERAL_COEF * float(np.sign(smell_asym)) * float(action[1])
+
         # Награда за совпадение НАПРАВЛЕНИЯ ДВИЖЕНИЯ с курсом на цель.
         # Без неё муха идеально рулит носом по запаху, но летит
         # перпендикулярно цели: развернуть корпус можно, а направить тягу —
@@ -884,6 +908,22 @@ class DrosophilaFlyEnv(gym.Env):
             ) ** ANTENNA_GAIN
             responses.append(conc * gain)
         return responses[0], responses[1]
+
+    def _odor_asymmetry(self, pos: np.ndarray, quat) -> float:
+        """Разность концентраций на усиках: c_left − c_right.
+
+        Положительна, когда источник слева от мухи. Используется для
+        сенсомоторного подкрепления «запах → руль» (см. step()).
+        """
+        if quat is None:
+            quat = p.getBasePositionAndOrientation(
+                self._fly_body, physicsClientId=self.client
+            )[1]
+        rot = _quat_to_matrix(quat)
+        c_left, c_right = self._antenna_response(
+            np.asarray(pos, dtype=np.float64), rot
+        )
+        return float(c_left - c_right)
 
     def _olfaction(self, pos: np.ndarray, rot: np.ndarray) -> np.ndarray:
         c_left, c_right = self._antenna_response(pos, rot)
