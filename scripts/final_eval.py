@@ -38,7 +38,7 @@ def load_brain(path, device):
     return brain, ckpt
 
 
-def run(env, brain, device, episodes, max_steps):
+def run(env, brain, device, episodes, max_steps, stochastic=False):
     rets, tgts, dists, mind, head_ok, move_ok, nsteps = [], [], [], [], [], [], []
     for _ in range(episodes):
         obs, _ = env.reset()
@@ -52,7 +52,8 @@ def run(env, brain, device, episodes, max_steps):
             }
             with torch.no_grad():
                 action, _lp, _v, hidden, _mu, _drive = brain.act(
-                    ot, hidden, torch.zeros(1, 1, device=device), deterministic=True
+                    ot, hidden, torch.zeros(1, 1, device=device),
+                    deterministic=not stochastic,
                 )
             a = action.squeeze(0).cpu().numpy()
             obs, r, term, trunc, info = env.step(a)
@@ -95,12 +96,16 @@ def main() -> None:
     ap.add_argument("--checkpoint", default="checkpoints/best_fly.pt")
     ap.add_argument("--episodes", type=int, default=5)
     ap.add_argument("--max-steps", type=int, default=600)
+    ap.add_argument("--seed", type=int, default=31)
+    ap.add_argument("--stochastic", action="store_true",
+                    help="сэмплировать действия из распределения политики, "
+                         "а не брать чистый mu")
     args = ap.parse_args()
 
     device = torch.device("cpu")
-    env = DrosophilaFlyEnv(render_mode=None, seed=31)
+    env = DrosophilaFlyEnv(render_mode=None, seed=args.seed)
     brain, ckpt = load_brain(args.checkpoint, device)
-    r = run(env, brain, device, args.episodes, args.max_steps)
+    r = run(env, brain, device, args.episodes, args.max_steps, args.stochastic)
 
     print("чекпоинт: %s" % args.checkpoint)
     print("  total_steps в чекпоинте: %s" % ckpt.get("total_steps"))
