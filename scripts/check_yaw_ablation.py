@@ -94,7 +94,7 @@ def run_variant(env, brain, device, mode, episodes, max_steps):
             obs, r, term, trunc, info = env.step(a)
             total += r
             ep_dists.append(env._target_distance())
-            if info.get("target_reached"):
+            if info.get("reached_target"):
                 reached += 1
             if term or trunc:
                 break

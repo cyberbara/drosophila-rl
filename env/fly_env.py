@@ -557,8 +557,24 @@ class DrosophilaFlyEnv(gym.Env):
         up = rot[:, 2]
         cos_tilt = float(np.clip(up[2], 0.30, 1.0))
         weight = FLY_MASS * GRAVITY
-        thrust = min(weight / cos_tilt + action[0] * THRUST_SPAN, MAX_THRUST)
-        force = up * thrust
+        # Базовая тяга компенсирует вес: её вертикальная составляющая
+        # равна ровно весу (up[2] * weight/cos_tilt = weight), а
+        # горизонтальная — за счёт наклона корпуса — разгоняет муху.
+        base_thrust = min(weight / cos_tilt, MAX_THRUST)
+        force = up * base_thrust
+        # Команда тяги добавляет ТОЛЬКО горизонтальное усилие.
+        #
+        # Раньше она добавлялась вдоль оси «вверх» тела целиком, и её
+        # вертикальная часть (до 37% веса при полном газе) ничем не
+        # компенсировалась. Муха набирала высоту и в итоге зависала НАД
+        # целью: направляющие члены награды (курс, скорость, направление
+        # тяги) считаются только в горизонтальной плоскости, поэтому
+        # снижаться было не за что, и цель становилась физически
+        # недостижимой (см. scripts/check_target_contact.py).
+        horiz = np.array([up[0], up[1], 0.0], dtype=np.float64)
+        hnorm = float(np.linalg.norm(horiz))
+        if hnorm > 1e-6:
+            force = force + (horiz / hnorm) * (action[0] * THRUST_SPAN)
         # ВАЖНО: при WORLD_FRAME точка приложения задаётся в мировых
         # координатах. Если указать [0,0,0], сила «приложится» к мировому
         # началу координат и создаст чудовищный момент: тело начнёт вращаться
@@ -589,6 +605,13 @@ class DrosophilaFlyEnv(gym.Env):
         # добавляем небольшую силу вглубь. Это не «чит» — награда за
         # столкновение остаётся, отталкивание лишь не даёт телу
         # бесконечно скользить вдоль стены.
+        #
+        # ВАЖНО: границы берутся из РЕАЛЬНОЙ геометрии комнаты. Пол лежит
+        # на z = 0, потолок — на z = ROOM_Z. Раньше по вертикали
+        # использовалось ROOM_Z / 2 = 1.5 м, то есть СЕРЕДИНА комнаты:
+        # муха летает на высоте 1.5-1.7 м и потому постоянно получала
+        # отталкивание вниз (до 12% веса), засаживалась на 1.15 м, а цель
+        # оставалась на исходной высоте — и становилась недостижимой.
         margin = 0.35
         push = np.zeros(3, dtype=np.float64)
         push[0] = (
@@ -597,11 +620,11 @@ class DrosophilaFlyEnv(gym.Env):
         push[1] = (
             (abs(pos[1]) - (ROOM_Y / 2 - margin)) * np.sign(pos[1]) if abs(pos[1]) > ROOM_Y / 2 - margin else 0.0
         )
-        push[2] = (
-            (abs(pos[2]) - (ROOM_Z / 2 - margin)) * np.sign(pos[2]) if abs(pos[2]) > ROOM_Z / 2 - margin else 0.0
-        )
+        # пол: выталкиваем вверх; потолок: вниз
         if pos[2] < margin:
-            push[2] = (margin - pos[2])  # пол
+            push[2] = (margin - pos[2])
+        elif pos[2] > ROOM_Z - margin:
+            push[2] = (pos[2] - (ROOM_Z - margin))
         if np.any(push != 0.0):
             p.applyExternalForce(
                 self._fly_body,

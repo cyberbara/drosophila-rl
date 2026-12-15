@@ -465,6 +465,14 @@ def train(args: argparse.Namespace) -> None:
 
                 next_obs, reward, terminated, truncated, info = env.step(action_np)
 
+                # Цель засчитывается в шаге касания, а эпизод обычно длится
+                # сотни шагов. Считать достижения можно только здесь — в
+                # последнем шаге эпизода info["reached_target"] уже не несёт
+                # факт касания (цель телепортировалась), поэтому счётчик
+                # накапливается по всем шагам, а не в момент завершения.
+                if info.get("reached_target", False):
+                    ep_reached += 1
+
                 # Для truncated-шага нужен истинный бутстрап по финальному состоянию
                 boot_value = 0.0
                 if truncated and not terminated:
@@ -486,8 +494,6 @@ def train(args: argparse.Namespace) -> None:
                 hidden = next_hidden
 
                 if terminated or truncated:
-                    if info.get("reached_target", False):
-                        ep_reached += 1
                     ep_returns.append(cur_return)
                     ep_lengths.append(cur_len)
                     cur_return = 0.0
