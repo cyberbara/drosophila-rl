@@ -41,7 +41,7 @@ def policy_mu1(brain, device):
         }
         h = brain.initial_hidden(1, device=device)
         mu, _ls, _v, _h = brain.forward_with_memory(
-            ot, h, torch.zeros(1, 4, device=device)
+            ot, h, torch.zeros(1, brain.n_kenyon, device=device)
         )
     brain.train()
     return float(mu[0, 1].item())
@@ -68,17 +68,20 @@ def main() -> None:
     )
 
     n_steps = 400
-    buffer = RolloutBuffer(
-        n_steps=n_steps,
-        obs_shapes={"vision": (2, 16, 16), "olfaction": (4,), "proprioception": (9,)},
-        n_actions=4,
-        hidden_dim=128,
-        n_kenyon=128,
-    )
+
+    def make_buffer():
+        return RolloutBuffer(
+            n_steps=n_steps,
+            obs_shapes={"vision": (2, 16, 16), "olfaction": (4,), "proprioception": (9,)},
+            n_actions=4,
+            hidden_dim=128,
+            n_kenyon=128,
+        )
 
     mus = []
     for _ in range(8):
         mus.append(policy_mu1(brain, device))
+        buffer = make_buffer()
 
         hidden = brain.initial_hidden(1, device=device)
         for _ in range(n_steps):
