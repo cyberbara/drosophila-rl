@@ -64,10 +64,10 @@ MAX_SPIN = 12.0       # предел угловой скорости, рад/с
 # ODOR_D0 подобран так, чтобы перепад между левым и правым усиком
 # уверенно читался на дистанциях 1-3 м (см. scripts/analyze_odor.py):
 # без этого направляющего сигнала «запах» не даёт направления к цели.
-ODOR_D0 = 0.45        # радиус «запахового пятна», м
+ODOR_D0 = 0.60        # радиус «запахового пятна», м
 
 TARGET_RADIUS = 0.12      # радиус мишени (источника запаха), м
-TARGET_VISUAL_RADIUS = 0.16  # визуальный радиус: в кадре 16x16 мишень должна
+TARGET_VISUAL_RADIUS = 0.26  # визуальный радиус: в кадре 16x16 мишень должна
                             # занимать несколько пикселей, иначе её не видно
 TARGET_REACHED = 0.22     # дистанция, на которой цель считается достигнутой
 COLUMN_COUNT = 4          # количество статичных колонн
@@ -90,9 +90,12 @@ CAMERA_FAR = 12.0
 # собственной геометрии и видит одноцветную кашу вместо сцены.
 LEFT_EYE_OFFSET = np.array([0.055, 0.030, 0.012], dtype=np.float64)
 RIGHT_EYE_OFFSET = np.array([0.055, -0.030, 0.012], dtype=np.float64)
-# Усики разнесены широко (как у дрозофилы): разница концентраций на левом
-# и правом усике и есть сигнал направления к источнику запаха.
-ANTENNA_OFFSETS = (np.array([0.03, 0.06, 0.0]), np.array([0.03, -0.06, 0.0]))
+# Усики разнесены широко, как у дрозофилы, и имеют направленные лепестки
+# чувствительности: источник слева «обдувает» левое усико сильнее.
+# Именно эта асимметрия и даёт мухе направление к источнику запаха.
+ANTENNA_OFFSETS = (np.array([0.03, 0.15, 0.0]), np.array([0.03, -0.15, 0.0]))
+ANTENNA_GAIN = 1.4       # глубина направленного отклика усика
+ANTENNA_BASELINE = 0.05  # «фон» отклика, чтобы лепесток не обнулялся
 
 
 def _quat_to_matrix(quat: Tuple[float, float, float, float]) -> np.ndarray:
@@ -172,8 +175,8 @@ class DrosophilaFlyEnv(gym.Env):
                 "vision": gym.spaces.Box(
                     low=0.0, high=1.0, shape=(2, VISION_SIZE, VISION_SIZE), dtype=np.float32
                 ),
-                "olfaction": gym.spaces.Box(low=-10.0, high=10.0, shape=(4,), dtype=np.float32),
-                "proprioception": gym.spaces.Box(low=-50.0, high=50.0, shape=(9,), dtype=np.float32),
+                "olfaction": gym.spaces.Box(low=-2.0, high=2.0, shape=(4,), dtype=np.float32),
+                "proprioception": gym.spaces.Box(low=-5.0, high=5.0, shape=(9,), dtype=np.float32),
             }
         )
         self.action_space = gym.spaces.Box(low=-1.0, high=1.0, shape=(4,), dtype=np.float32)
@@ -184,6 +187,8 @@ class DrosophilaFlyEnv(gym.Env):
         self._prev_odor: float = 0.0
         self._threat_timer: int = 0
         self._threat_body: Optional[int] = None
+        # флаг «уже получили штраф за касание колонны» (сбрасывается при отрыве)
+        self._column_touched: bool = False
 
         # Идентификаторы тел
         self._fly_body: int = -1
@@ -314,7 +319,7 @@ class DrosophilaFlyEnv(gym.Env):
         visual = p.createVisualShape(
             p.GEOM_SPHERE,
             radius=TARGET_VISUAL_RADIUS,
-            rgbaColor=(0.15, 0.9, 0.25, 1.0),
+            rgbaColor=(0.20, 1.00, 0.30, 1.0),
             physicsClientId=self.client,
         )
         self._target_body = p.createMultiBody(
@@ -409,19 +414,35 @@ class DrosophilaFlyEnv(gym.Env):
 
         rng = self._rng()
 
-        # Позиция мухи
-        pos = np.array(
-            [rng.uniform(-1.2, 1.2), rng.uniform(-1.2, 1.2), rng.uniform(0.8, 2.0)]
-        )
+        # Позиция мухи (не ближе 0.45 м к колоннам, иначе спавн внутри
+        # колонны даёт мгновенный штраф и обрыв эпизода)
+        for _ in range(200):
+            pos = np.array(
+                [rng.uniform(-1.2, 1.2), rng.uniform(-1.2, 1.2), rng.uniform(0.8, 2.0)]
+            )
+            if not self._too_close_to_column(pos):
+                break
         # Начальный наклон небольшой (корпус почти горизонтален)
         self._attitude = np.array(
-            [
-                rng.uniform(-0.08, 0.08),
-                rng.uniform(-0.08, 0.08),
-                rng.uniform(-math.pi, math.pi),
-            ],
+            [rng.uniform(-0.08, 0.08), rng.uniform(-0.08, 0.08), 0.0], dtype=np.float64
+        )
+
+        # Новая цель (учитывает позицию мухи — не ближе 0.8 м и не вплотную к колонне)
+        self._place_target()
+
+        # Ориентируем муху в сторону источника запаха: как живая дрозофила,
+        # которая уже учуяла градиент и повернулась к источнику. Без этого
+        # цель половину времени оказывается за спиной, где разница концентраций
+        # на усиках равна нулю и навигация невозможна в принципе.
+        target_pos = np.asarray(
+            p.getBasePositionAndOrientation(
+                self._target_body, physicsClientId=self.client
+            )[0],
             dtype=np.float64,
         )
+        desired_yaw = math.atan2(target_pos[1] - pos[1], target_pos[0] - pos[0])
+        self._attitude[2] = desired_yaw + rng.uniform(-0.5, 0.5)
+
         quat = self._target_quaternion()
         p.resetBasePositionAndOrientation(
             self._fly_body, pos.tolist(), list(quat), physicsClientId=self.client
@@ -433,9 +454,6 @@ class DrosophilaFlyEnv(gym.Env):
             physicsClientId=self.client,
         )
 
-        # Новая цель
-        self._place_target()
-
         # Сброс угроз
         self._remove_threat()
         self._threat_timer = THREAT_INTERVAL
@@ -443,6 +461,7 @@ class DrosophilaFlyEnv(gym.Env):
         self._steps = 0
         self._prev_distance = self._target_distance()
         self._prev_odor = self._odor_at(pos)
+        self._column_touched = False
 
         obs = self._get_obs()
         return obs, self._info()
@@ -559,8 +578,15 @@ class DrosophilaFlyEnv(gym.Env):
         if hit_threat:
             reward -= 5.0
             terminated = True
-        if hit_column:
+        if hit_column and not self._column_touched:
+            # штраф за касание колонны — РАЗОВЫЙ: если взирать в колонну
+            # много шагов подряд, набегает -0.5 на каждом шаге и reward
+            # уходит в минус сотни. Касание засчитывается один раз до
+            # отрыва от колонны.
             reward -= 0.5
+            self._column_touched = True
+        elif not hit_column:
+            self._column_touched = False
 
         truncated = self._steps >= self.max_steps
 
@@ -647,15 +673,42 @@ class DrosophilaFlyEnv(gym.Env):
         d = float(np.linalg.norm(target - pos))
         return 1.0 / (1.0 + (d / ODOR_D0) ** 2)
 
+    def _antenna_response(self, pos: np.ndarray, rot: np.ndarray) -> Tuple[float, float]:
+        """Отклик левого и правого усика с учётом направленного лепестка.
+
+        Усик «слышит» источник тем сильнее, чем ближе направление на цель
+        к направлению усика. Именно эта разница и кодирует азимут на цель.
+        """
+        target = np.asarray(
+            p.getBasePositionAndOrientation(self._target_body, physicsClientId=self.client)[0],
+            dtype=np.float64,
+        )
+        responses = []
+        for i, offset in enumerate(ANTENNA_OFFSETS):
+            ant = pos + rot @ offset
+            to_target = target - ant
+            dist = float(np.linalg.norm(to_target))
+            conc = 1.0 / (1.0 + (dist / ODOR_D0) ** 2)
+            if dist > 1e-6:
+                direction = to_target / dist
+            else:
+                direction = rot[:, 0]
+            # ось усика: влево (+Y базы) для левого, вправо (-Y) для правого
+            axis = rot[:, 1] if i == 0 else -rot[:, 1]
+            cos_a = float(np.clip(np.dot(direction, axis), -1.0, 1.0))
+            gain = ANTENNA_BASELINE + (1.0 - ANTENNA_BASELINE) * (
+                0.5 * (1.0 + cos_a)
+            ) ** ANTENNA_GAIN
+            responses.append(conc * gain)
+        return responses[0], responses[1]
+
     def _olfaction(self, pos: np.ndarray, rot: np.ndarray) -> np.ndarray:
-        left_ant = pos + rot @ ANTENNA_OFFSETS[0]
-        right_ant = pos + rot @ ANTENNA_OFFSETS[1]
-        c_left = self._odor_at(left_ant)
-        c_right = self._odor_at(right_ant)
+        c_left, c_right = self._antenna_response(pos, rot)
 
         c_center = self._odor_at(pos)
-        gradient = (c_center - self._prev_odor) * 50.0
-        gradient = float(np.clip(gradient, -5.0, 5.0))
+        # темп-градиент запаха: положительный — источник ближе
+        gradient = (c_center - self._prev_odor) * 8.0
+        gradient = float(np.clip(gradient, -1.0, 1.0))
 
         danger = 0.0
         if self._threat_body is not None:
@@ -665,6 +718,9 @@ class DrosophilaFlyEnv(gym.Env):
             d = float(np.linalg.norm(np.asarray(tpos) - pos))
             danger = float(np.clip(1.5 - d / 0.8, 0.0, 1.0))
 
+        # 4-й компонент по ТЗ — индикатор опасности (падающая сфера).
+        # Направление к источнику сеть выводит сама из разницы концентраций
+        # на левом и правом усике — это линейная комбинация двух входов.
         return np.array([c_left, c_right, gradient, danger], dtype=np.float64)
 
     def _proprioception(self, pos: np.ndarray, rot: np.ndarray) -> np.ndarray:
@@ -675,9 +731,11 @@ class DrosophilaFlyEnv(gym.Env):
         ang = np.asarray(ang_vel, dtype=np.float64)
 
         rot_T = rot.T
-        lin_local = rot_T @ lin
-        ang_local = rot_T @ ang
-        gravity_local = rot_T @ np.array([0.0, 0.0, -GRAVITY])
+        # Всё приводится к диапазону [-1, 1]: скорости нормируются на
+        # предельные, гравитация даётся единичным вектором в базе мухи.
+        lin_local = rot_T @ lin / MAX_SPEED
+        ang_local = rot_T @ ang / MAX_SPIN
+        gravity_local = rot_T @ np.array([0.0, 0.0, -1.0])
 
         return np.concatenate([lin_local, ang_local, gravity_local])
 
@@ -703,20 +761,34 @@ class DrosophilaFlyEnv(gym.Env):
             dtype=np.float64,
         )
         pos = np.array([0.0, 0.0, 1.0])
-        for _ in range(50):
+        for _ in range(200):
+            # Источник запаха — на уровне полёта мухи (как феромонный след
+            # вблизи поверхности): так азимут, который дают усики, однозначно
+            # определяет направление, и навигация по запаху становится
+            # разрешимой задачей. Высота мухи над целью остаётся свободной
+            # — её задаёт вертикальная составляющая управления.
             pos = np.array(
                 [
                     rng.uniform(-ROOM_X / 2 + 0.4, ROOM_X / 2 - 0.4),
                     rng.uniform(-ROOM_Y / 2 + 0.4, ROOM_Y / 2 - 0.4),
-                    rng.uniform(0.4, ROOM_Z - 0.4),
+                    float(np.clip(fly_pos[2] + rng.uniform(-0.6, 0.6), 0.4, ROOM_Z - 0.4)),
                 ]
             )
-            if np.linalg.norm(pos - fly_pos) > 0.8:
+            if np.linalg.norm(pos - fly_pos) > 0.8 and not self._too_close_to_column(pos):
                 break
         p.resetBasePositionAndOrientation(
             self._target_body, pos.tolist(), [0.0, 0.0, 0.0, 1.0],
             physicsClientId=self.client,
         )
+
+    def _too_close_to_column(self, pos: np.ndarray, margin: float = 0.45) -> bool:
+        """Есть ли колонна рядом с точкой (нельзя ставить цель внутрь колонны)."""
+        for cb in self._column_bodies:
+            cpos, _ = p.getBasePositionAndOrientation(cb, physicsClientId=self.client)
+            d = float(np.linalg.norm(np.array([pos[0] - cpos[0], pos[1] - cpos[1]])))
+            if d < COLUMN_RADIUS + margin:
+                return True
+        return False
 
     def _spawn_threat(self) -> None:
         self._remove_threat()

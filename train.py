@@ -115,10 +115,11 @@ class RolloutBuffer:
         self, gamma: float, gae_lambda: float, last_value: float
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Generalized Advantage Estimation с корректным учётом done/truncated."""
+        n = self.ptr  # фактически собранное число шагов
         advantages = np.zeros(self.n_steps, dtype=np.float32)
         last_gae = 0.0
-        for t in reversed(range(self.n_steps)):
-            if t == self.n_steps - 1:
+        for t in reversed(range(n)):
+            if t == n - 1:
                 next_value = last_value
             elif self.truncated[t]:
                 # эпизод обрезан по лимиту времени: бутстрапим истинным
@@ -136,15 +137,16 @@ class RolloutBuffer:
 
     def build_sequences(self, seq_len: int) -> List[Tuple[int, int]]:
         """Границы последовательностей: не пересекаем границы эпизодов."""
+        n = self.ptr
         sequences: List[Tuple[int, int]] = []
         start = 0
-        for t in range(self.n_steps):
+        for t in range(n):
             episode_end = bool(self.terminated[t] or self.truncated[t])
             if episode_end or (t - start + 1) >= seq_len:
                 sequences.append((start, t + 1))
                 start = t + 1
-        if start < self.n_steps:
-            sequences.append((start, self.n_steps))
+        if start < n:
+            sequences.append((start, n))
         return sequences
 
 
@@ -297,7 +299,11 @@ class PPOTrainer:
             ratio = log_ratio.exp()
 
             with torch.no_grad():
-                log_approx_kl = (log_ratio - (ratio - 1.0)).mean()
+                # Оценка KL(p_old || p_new) = E_old[log r - (r - 1)].
+                # ВАЖНО: именно такой знак — оценка положительна и совпадает
+                # с эталонным KL; обратный знак даёт отрицательные значения
+                # и ломает адаптивное снижение lr по порогу target_kl.
+                log_approx_kl = ((ratio - 1.0) - log_ratio).mean()
                 approx_kl = float(log_approx_kl)
                 clip_frac = float(((ratio - 1.0).abs() > self.clip_coef).float().mean())
 
@@ -323,11 +329,11 @@ class PPOTrainer:
             loss.backward()
 
             weight = B * length
-            agg["policy_loss"] += float(policy_loss) * weight
-            agg["value_loss"] += float(value_loss) * weight
-            agg["entropy"] += float(entropy_mean) * weight
+            agg["policy_loss"] += float(policy_loss.detach()) * weight
+            agg["value_loss"] += float(value_loss.detach()) * weight
+            agg["entropy"] += float(entropy_mean.detach()) * weight
             agg["approx_kl"] += approx_kl * weight
-            agg["ratio"] += float(ratio.mean()) * weight
+            agg["ratio"] += float(ratio.detach().mean()) * weight
             n_elements += weight
 
         # адаптивное снижение lr приtoo большом KL (как в Stable-Baselines3)
