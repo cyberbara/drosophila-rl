@@ -72,6 +72,11 @@ TARGET_VISUAL_RADIUS = 0.26  # визуальный радиус: в кадре 
 TARGET_REACHED = 0.22     # дистанция, на которой цель считается достигнутой
 TARGET_MIN_DIST = 1.0     # ближе не ставим: цель должна быть «впереди»
 TARGET_MAX_DIST = 3.0     # дальше не ставим: бонус обесценивается дисконтом
+# Сектор передней полусферы, в котором ставится цель (± градусы от
+# текущего курса мухи). Источник всегда там, где усики различают его
+# сторону: сзади разность концентраций равна нулю, и навигация по запаху
+# становится невозможной в принципе.
+TARGET_FRONT_ARC_DEG = 75.0
 COLUMN_COUNT = 4          # количество статичных колонн
 COLUMN_RADIUS = 0.18
 COLUMN_HEIGHT = 2.6
@@ -438,9 +443,25 @@ class DrosophilaFlyEnv(gym.Env):
             )
             if not self._too_close_to_column(pos):
                 break
-        # Начальный наклон небольшой (корпус почти горизонтален)
+        # Начальный наклон небольшой (корпус почти горизонтален).
+        #
+        # Курс СЛУЧАЙНЫЙ, а не «сразу к цели». Если развернуть муху носом
+        # к цели, то на старте эпизода: а) разность концентраций на усиках
+        # почти нулевая (источник прямо по носу) — запах не даёт никакого
+        # указания, куда поворачивать; б) награда за курс уже близка к
+        # максимуму, и учиться её улучшать не на чем. Политика в такой
+        # постановке не может связать запах с рысканием и выучивает
+        # постоянный рыск в одну сторону вместо реакции на источник.
+        # Случайный курс оставляет обучающий сигнал: цель всегда впереди
+        # (см. _place_target), и выигрыш даёт поворот к более сильному
+        # запаху.
         self._attitude = np.array(
-            [rng.uniform(-0.08, 0.08), rng.uniform(-0.08, 0.08), 0.0], dtype=np.float64
+            [
+                rng.uniform(-0.08, 0.08),
+                rng.uniform(-0.08, 0.08),
+                rng.uniform(-math.pi, math.pi),
+            ],
+            dtype=np.float64,
         )
 
         # Сначала переносим муху в новую точку, и только потом ставим цель:
@@ -459,21 +480,9 @@ class DrosophilaFlyEnv(gym.Env):
         )
 
         # Новая цель (учитывает позицию мухи — не ближе TARGET_MIN_DIST
-        # и не вплотную к колонне)
+        # и не вплотную к колонне). Цель ставится в передней полусфере
+        # относительно текущего курса (см. _place_target).
         self._place_target()
-
-        # Ориентируем муху в сторону источника запаха: как живая дрозофила,
-        # которая уже учуяла градиент и повернулась к источнику. Без этого
-        # цель половину времени оказывается за спиной, где разница концентраций
-        # на усиках равна нулю и навигация невозможна в принципе.
-        target_pos = np.asarray(
-            p.getBasePositionAndOrientation(
-                self._target_body, physicsClientId=self.client
-            )[0],
-            dtype=np.float64,
-        )
-        desired_yaw = math.atan2(target_pos[1] - pos[1], target_pos[0] - pos[0])
-        self._attitude[2] = desired_yaw + rng.uniform(-0.5, 0.5)
 
         quat = self._target_quaternion()
         p.resetBasePositionAndOrientation(
@@ -920,8 +929,25 @@ class DrosophilaFlyEnv(gym.Env):
             p.getBasePositionAndOrientation(self._fly_body, physicsClientId=self.client)[0],
             dtype=np.float64,
         )
+        # Текущий курс мухи: цель ставим В ПЕРЕДНЕЙ полусфере, иначе
+        # источник окажется за спиной, где разность концентраций на усиках
+        # равна нулю — по запаху нельзя понять, в какую сторону поворачивать,
+        # и навигация невозможна в принципе.
+        cur_quat = p.getBasePositionAndOrientation(
+            self._fly_body, physicsClientId=self.client
+        )[1]
+        rot = _quat_to_matrix(cur_quat)
+        nose = np.array([rot[0, 0], rot[1, 0]], dtype=np.float64)
+        yaw_now = float(math.atan2(nose[1], nose[0]))
+
         pos = np.array([0.0, 0.0, 1.0])
-        for _ in range(200):
+        for _ in range(300):
+            # Азимут цели относительно текущего курса: ±TARGET_FRONT_ARC_DEG.
+            # Источник всегда в секторе, где усики различают его сторону.
+            azim = yaw_now + math.radians(
+                rng.uniform(-TARGET_FRONT_ARC_DEG, TARGET_FRONT_ARC_DEG)
+            )
+            dist = rng.uniform(TARGET_MIN_DIST, TARGET_MAX_DIST)
             # Источник запаха — на уровне полёта мухи (как феромонный след
             # вблизи поверхности): так азимут, который дают усики, однозначно
             # определяет направление, и навигация по запаху становится
@@ -934,8 +960,10 @@ class DrosophilaFlyEnv(gym.Env):
             # (10 * 0.99^300 ≈ 0.05) и не даёт обучающего сигнала.
             pos = np.array(
                 [
-                    rng.uniform(-ROOM_X / 2 + 0.4, ROOM_X / 2 - 0.4),
-                    rng.uniform(-ROOM_Y / 2 + 0.4, ROOM_Y / 2 - 0.4),
+                    float(np.clip(fly_pos[0] + math.cos(azim) * dist,
+                                  -ROOM_X / 2 + 0.4, ROOM_X / 2 - 0.4)),
+                    float(np.clip(fly_pos[1] + math.sin(azim) * dist,
+                                  -ROOM_Y / 2 + 0.4, ROOM_Y / 2 - 0.4)),
                     # Цель на ТОМ ЖЕ уровне, что и муха. Иначе муха должна
                     # одновременно учиться управлять высотой и лететь
                     # горизонтально — задача распадается на два независимых
@@ -946,9 +974,9 @@ class DrosophilaFlyEnv(gym.Env):
                     float(np.clip(fly_pos[2], 0.4, ROOM_Z - 0.4)),
                 ]
             )
-            dist = float(np.linalg.norm(pos - fly_pos))
+            real_dist = float(np.linalg.norm(pos - fly_pos))
             if (
-                TARGET_MIN_DIST <= dist <= TARGET_MAX_DIST
+                TARGET_MIN_DIST * 0.6 <= real_dist <= TARGET_MAX_DIST
                 and not self._too_close_to_column(pos)
             ):
                 break
