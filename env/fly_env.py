@@ -85,8 +85,10 @@ MAX_EPISODE_STEPS = 600
 # --- Коэффициенты награды -------------------------------------------------
 APPROACH_COEF = 6.0    # вес награды за сокращение дистанции (за метр)
 HEADING_COEF = 0.5     # вес награды за ИЗМЕНЕНИЕ выравнивания по курсу на цель
+VELOCITY_COEF = 1.0    # вес награды за ИЗМЕНЕНИЕ совпадения скорости с курсом на цель
 STEP_PENALTY = 0.005   # расход энергии за шаг
 TARGET_BONUS = 10.0    # бонус за достижение цели
+FLOOR_PENALTY = 0.02   # штраф за полёт ниже 0.3 м (муха не должна падать)
 
 VISION_SIZE = 16          # разрешение камеры (16x16 на глаз)
 CAMERA_FOV = 100.0
@@ -197,6 +199,11 @@ class DrosophilaFlyEnv(gym.Env):
         self._threat_body: Optional[int] = None
         # флаг «уже получили штраф за касание колонны» (сбрасывается при отрыве)
         self._column_touched: bool = False
+        # флаг «уже получили штраф за касание стены» (сбрасывается при отрыве)
+        self._wall_touched: bool = False
+        # предыдущие значения потенциальных функций (курс, направление скорости)
+        self._prev_heading: float = 0.0
+        self._prev_vel_align: float = 0.0
 
         # Идентификаторы тел
         self._fly_body: int = -1
@@ -487,7 +494,9 @@ class DrosophilaFlyEnv(gym.Env):
         self._prev_distance = self._target_distance()
         self._prev_odor = self._odor_at(pos)
         self._prev_heading = self._heading_alignment(pos)
+        self._prev_vel_align = self._velocity_alignment(pos, [0.0, 0.0, 0.0])
         self._column_touched = False
+        self._wall_touched = False
 
         obs = self._get_obs()
         return obs, self._info()
@@ -546,6 +555,34 @@ class DrosophilaFlyEnv(gym.Env):
             physicsClientId=self.client,
         )
 
+        # --- 3b. Мягкое отталкивание от стен ------------------------------
+        # Муха не должна застревать в углу: близко к границе комнаты
+        # добавляем небольшую силу вглубь. Это не «чит» — награда за
+        # столкновение остаётся, отталкивание лишь не даёт телу
+        # бесконечно скользить вдоль стены.
+        margin = 0.35
+        push = np.zeros(3, dtype=np.float64)
+        push[0] = (
+            (abs(pos[0]) - (ROOM_X / 2 - margin)) * np.sign(pos[0]) if abs(pos[0]) > ROOM_X / 2 - margin else 0.0
+        )
+        push[1] = (
+            (abs(pos[1]) - (ROOM_Y / 2 - margin)) * np.sign(pos[1]) if abs(pos[1]) > ROOM_Y / 2 - margin else 0.0
+        )
+        push[2] = (
+            (abs(pos[2]) - (ROOM_Z / 2 - margin)) * np.sign(pos[2]) if abs(pos[2]) > ROOM_Z / 2 - margin else 0.0
+        )
+        if pos[2] < margin:
+            push[2] = (margin - pos[2])  # пол
+        if np.any(push != 0.0):
+            p.applyExternalForce(
+                self._fly_body,
+                -1,
+                forceObj=(-push * 0.004).tolist(),
+                posObj=list(pos),
+                flags=p.WORLD_FRAME,
+                physicsClientId=self.client,
+            )
+
         # --- 4. Сервопривод ориентации + шаг физики -----------------------
         self._apply_attitude_servo()
         p.stepSimulation(physicsClientId=self.client)
@@ -553,7 +590,8 @@ class DrosophilaFlyEnv(gym.Env):
         # Ограничение энергии: не даём мухе разогнаться настолько, чтобы
         # проскочить сквозь стену (защита от туннелирования).
         lin_vel, ang_vel = p.getBaseVelocity(self._fly_body, physicsClientId=self.client)
-        lin = np.asarray(lin_vel, dtype=np.float64)
+        new_lin_vel = np.asarray(lin_vel, dtype=np.float64)
+        lin = new_lin_vel
         ang = np.asarray(ang_vel, dtype=np.float64)
         speed = float(np.linalg.norm(lin))
         if speed > MAX_SPEED:
@@ -604,23 +642,47 @@ class DrosophilaFlyEnv(gym.Env):
         reward += HEADING_COEF * (heading - self._prev_heading)
         self._prev_heading = heading
 
+        # Награда за совпадение НАПРАВЛЕНИЯ ДВИЖЕНИЯ с курсом на цель.
+        # Без неё муха идеально рулит носом по запаху, но летит перпендикулярно
+        # цели: развернуть корпус можно, а направить тягу — это уже другой
+        # навык (тангаж), и без отдельного сигнала он не выучивается.
+        # Потенциальная форма (изменение выравнивания скорости) не даёт
+        # начислять награду за статичное удержание курса.
+        vel_align = self._velocity_alignment(new_pos, new_lin_vel)
+        reward += VELOCITY_COEF * (vel_align - self._prev_vel_align)
+        self._prev_vel_align = vel_align
+
+        # Муха не должна падать на пол: ниже 0.3 м — штраф.
+        if new_pos[2] < 0.3:
+            reward -= FLOOR_PENALTY
+
         reached = False
         if distance < TARGET_REACHED:
             reward += TARGET_BONUS
             reached = True
             self._place_target()
             distance = self._target_distance()
-            # Цель переехала — опорное значение потенциала «курс» надо
-            # пересчитать, иначе следующий шаг получит ложный скачок
-            # награды (курс к новой цели отличается от курса к старой).
-            self._prev_heading = self._heading_alignment(new_pos)
+            # Цель переехала — опорные значения потенциалов «курс» и
+            # «направление скорости» надо пересчитать, иначе следующий шаг
+            # получит ложный скачок награды (курс к новой цели отличается
+            # от курса к старой).
+            self._prev_heading = self._heading_alignment(new_pos, new_quat)
+            self._prev_vel_align = self._velocity_alignment(new_pos, new_lin_vel)
 
         reward -= STEP_PENALTY  # расход энергии на каждый шаг
 
         terminated = False
         if hit_wall:
-            reward -= 5.0
-            terminated = True
+            # Столкновение со стеной/полом — штраф, но НЕ обрыв эпизода.
+            # Строгий вариант (-5 и terminated) делает задачу невыгодной:
+            # политика выучивает, что выгоднее не рисковать вообще, и
+            # зависает на месте. Мягкий штраф учит держаться от стен,
+            # оставляя возможность долететь до цели.
+            if not self._wall_touched:
+                reward -= 1.0
+                self._wall_touched = True
+        else:
+            self._wall_touched = False
         if hit_threat:
             reward -= 5.0
             terminated = True
@@ -790,11 +852,50 @@ class DrosophilaFlyEnv(gym.Env):
     # ------------------------------------------------------------------ #
 
     def _heading_alignment(self, pos: np.ndarray, quat=None) -> float:
-        """Косинус угла между носом мухи и направлением на цель.
+        """Косинус азимутальной ошибки: насколько нос мухи совпадает с
+        направлением на цель ПО КУРСУ (в горизонтальной плоскости).
 
         Значение в [-1, 1]: +1 — цель точно по курсу, -1 — точно сзади.
         Используется как промежуточная награда, задающая градиент по углу
         рыскания (то есть по направлению разности концентраций на усиках).
+
+        Азимут, а не полный 3D-угол: иначе муха штрафуется за наклон корпуса
+        (тангаж/крен), который необходим для разгона к цели, и задача
+        становится противоречивой. Усики мухи реагируют именно на азимут.
+        """
+        target = np.asarray(
+            p.getBasePositionAndOrientation(self._target_body, physicsClientId=self.client)[0],
+            dtype=np.float64,
+        )
+        to_target = target - np.asarray(pos, dtype=np.float64)
+        # Горизонтальная проекция направления на цель
+        planar = np.array([to_target[0], to_target[1]], dtype=np.float64)
+        planar_norm = float(np.linalg.norm(planar))
+        if planar_norm < 1e-6:
+            return 1.0
+        planar /= planar_norm
+
+        # Продольная ось тела (нос) в мировых координатах. Берём реальную
+        # ориентацию тела, а не команду: сервопривод отрабатывает с задержкой,
+        # и по команде выравнивание завышалось бы.
+        if quat is None:
+            quat = p.getBasePositionAndOrientation(
+                self._fly_body, physicsClientId=self.client
+            )[1]
+        rot = _quat_to_matrix(quat)
+        nose = np.array([rot[0, 0], rot[1, 0]], dtype=np.float64)
+        nose_norm = float(np.linalg.norm(nose))
+        if nose_norm < 1e-6:
+            return 0.0
+        nose /= nose_norm
+        return float(np.clip(np.dot(nose, planar), -1.0, 1.0))
+
+    def _velocity_alignment(self, pos: np.ndarray, lin_vel) -> float:
+        """Косинус угла между направлением движения и направлением на цель.
+
+        Значение в [-1, 1]: +1 — летит прямо на цель, -1 — прямо от цели.
+        Если скорость близка к нулю, выравнивание не определено — берём 0,
+        чтобы не поощрять «шумное» поведение на месте.
         """
         target = np.asarray(
             p.getBasePositionAndOrientation(self._target_body, physicsClientId=self.client)[0],
@@ -805,16 +906,12 @@ class DrosophilaFlyEnv(gym.Env):
         if norm < 1e-6:
             return 1.0
         to_target /= norm
-        # Продольная ось тела (нос) в мировых координатах. Берём реальную
-        # ориентацию тела, а не команду: сервопривод отрабатывает с задержкой,
-        # и по команде выравнивание завышалось бы.
-        if quat is None:
-            quat = p.getBasePositionAndOrientation(
-                self._fly_body, physicsClientId=self.client
-            )[1]
-        rot = _quat_to_matrix(quat)
-        nose = rot[:, 0]
-        return float(np.clip(np.dot(nose, to_target), -1.0, 1.0))
+
+        v = np.asarray(lin_vel, dtype=np.float64)
+        speed = float(np.linalg.norm(v))
+        if speed < 0.05:
+            return 0.0
+        return float(np.clip(np.dot(v / speed, to_target), -1.0, 1.0))
 
     def _target_distance(self) -> float:
         pos = np.asarray(
@@ -849,7 +946,14 @@ class DrosophilaFlyEnv(gym.Env):
                 [
                     rng.uniform(-ROOM_X / 2 + 0.4, ROOM_X / 2 - 0.4),
                     rng.uniform(-ROOM_Y / 2 + 0.4, ROOM_Y / 2 - 0.4),
-                    float(np.clip(fly_pos[2] + rng.uniform(-0.6, 0.6), 0.4, ROOM_Z - 0.4)),
+                    # Цель на ТОМ ЖЕ уровне, что и муха. Иначе муха должна
+                    # одновременно учиться управлять высотой и лететь
+                    # горизонтально — задача распадается на два независимых
+                    # навыка, и PPO не выучивает ни один из них. Привязка
+                    # цели к высоте мухи оставляет одну задачу: навигация в
+                    # горизонтальной плоскости (как у настоящей дрозофилы,
+                    # которая выбирает высоту полета, а цель ищет по запаху).
+                    float(np.clip(fly_pos[2], 0.4, ROOM_Z - 0.4)),
                 ]
             )
             dist = float(np.linalg.norm(pos - fly_pos))

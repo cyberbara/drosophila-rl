@@ -80,7 +80,7 @@ class MushroomBodies(nn.Module):
         n_kenyon: int = 128,
         top_k: int = 16,
         eta: float = 0.05,
-        decay: float = 0.995,
+        decay: float = 1.0,
         init_scale: float = 0.25,
     ) -> None:
         super().__init__()
@@ -99,16 +99,28 @@ class MushroomBodies(nn.Module):
         # для ассоциативного обучения.
         self.register_buffer("hebb_weights", torch.zeros(n_kenyon, input_dim))
         self.register_buffer("hebb_bias", torch.zeros(n_kenyon))
-        self._init_memory()
-
-        # Проекция для градиентного пути (обычная обучаемая матрица)
-        self.input_proj = nn.Linear(input_dim, n_kenyon)
 
         # Усиление обонятельного входа. Концентрации у усиков порядка
         # 0.05-0.3, тогда как зрение и проприоцепция дают величины порядка 1.
         # Без усиления обонятельный канал тонет в шуме остальных входов, и
         # сеть не выделяет разность концентраций — сигнал азимута.
         self.register_buffer("olfaction_gain", torch.tensor(5.0))
+
+        # Скользящий baseline награды для центрирования модулятора
+        # reward-modulated Hebbian learning.
+        self.register_buffer("reward_baseline", torch.tensor(0.0))
+        self.baseline_rate = 0.01
+        # Масштаб модулятора: прибавка за достижение цели (10.0) должна
+        # давать заметный вклад в Hebbian-обновление, а штраф за шаг
+        # (0.005) — пренебрежимо малый. Один и тот же коэффициент для
+        # обеих величин не работает: либо награда за цель тонет в шуме,
+        # либо штраф за шаг перевешивает всё остальное.
+        self.mod_scale = 10.0
+
+        self._init_memory()
+
+        # Проекция для градиентного пути (обычная обучаемая матрица)
+        self.input_proj = nn.Linear(input_dim, n_kenyon)
 
     # ------------------------------------------------------------------ #
 
@@ -117,6 +129,7 @@ class MushroomBodies(nn.Module):
         with torch.no_grad():
             self.hebb_weights.normal_(0.0, self.init_scale)
             self.hebb_bias.normal_(0.0, self.init_scale * 0.5)
+            self.reward_baseline.zero_()
 
     def reset_memory(self) -> None:
         """Сброс ассоциативной памяти (новый эпизод).
@@ -165,16 +178,38 @@ class MushroomBodies(nn.Module):
         memory_feat = post + torch.relu(self.input_proj(olfaction))
 
         # --- Hebbian plasticity, без градиентов --------------------------
+        # Модулятор центрируется по скользящему среднему награды:
+        #   M = r − E[r]
+        # Это классическая схема reward-modulated Hebbian learning: ассоциация
+        # усиливается, когда результат ЛУЧШЕ среднего, и ослабевает, когда
+        # хуже. Без центрирования модулятор почти всегда отрицателен (штраф
+        # за каждый шаг, за пол, за стену), и правило Хебба превращается в
+        # анти-Хебба: нормы hebb-весов падали с 5.6 до 2.1 за эпизод, то
+        # есть память стиралась быстрее, чем decay её сохранял.
+        #
+        # ВАЖНО: умножение на decay=1.0 (то есть его отсутствие) сделано
+        # намеренно. Пост-синаптическая активность `post` вычисляется из
+        # самих hebb-весов, поэтому любое их затухание запускает
+        # «смертельную спираль»: веса → 0 ⇒ drive → 0 ⇒ post → 0 ⇒
+        # Hebbian-обновление прекращается ⇒ память уже не восстановится.
+        # Стабильность обеспечивается clamp(-1, 1), а «забывание» —
+        # отрицательной модуляцией, а не множителем decay.
         with torch.no_grad():
             pre = olfaction.detach()
-            mod = modulator.detach().view(-1, 1, 1)
+            raw_mod = modulator.detach().view(-1, 1) * self.mod_scale
+            # Скользящее среднее (экспоненциальное) — baseline награды
+            self.reward_baseline = (
+                (1.0 - self.baseline_rate) * self.reward_baseline
+                + self.baseline_rate * raw_mod.mean()
+            )
+            mod = (raw_mod - self.reward_baseline).clamp(-1.0, 1.0).view(-1, 1, 1)
             # ΔW = η · (post ⊗ pre) · modulator
             delta = self.eta * post.unsqueeze(-1) * pre.unsqueeze(1) * mod
             # сворачиваем батч-ось: память общая для всей «серии»
             delta = delta.sum(dim=0)
             self.hebb_weights.mul_(self.decay).add_(delta)
             # смещение: Δb = η · post · modulator
-            db = self.eta * (post * modulator.detach().view(-1, 1)).sum(dim=0)
+            db = self.eta * (post * mod.view(-1, 1)).sum(dim=0)
             self.hebb_bias.mul_(self.decay).add_(db)
             # нормировка, чтобы веса не разрастались
             self.hebb_weights.clamp_(-1.0, 1.0)
