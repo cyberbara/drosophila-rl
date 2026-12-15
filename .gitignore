@@ -16,5 +16,9 @@ checkpoints/*.pt
 .ipynb_checkpoints/
 
 # Превью-видео (генерируется скриптом, тяжёлый файл)
-preview/*.mp4
+# Превью-видео. Сам ролик preview/flight.mp4 лежит в репозитории (1.8 МБ),
+# поэтому правило ниже исключает только рабочие артефакты, но не его.
+preview/test.mp4
+preview/preview_sample.mp4
 preview/*.png
+*.mp4.tmp
