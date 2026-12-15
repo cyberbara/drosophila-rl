@@ -14,3 +14,7 @@ checkpoints/*.pt
 .vscode/
 .pytest_cache/
 .ipynb_checkpoints/
+
+# Превью-видео (генерируется скриптом, тяжёлый файл)
+preview/*.mp4
+preview/*.png
