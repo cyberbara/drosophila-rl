@@ -165,33 +165,55 @@ def make_marker(env):
     )
 
 
-def camera_view(target: np.ndarray):
-    """Камера в центре комнаты, смотрит на муху (сцена всегда в кадре)."""
-    eye = np.array(
-        [target[0] * 0.30 + 1.30, target[1] * 0.30 - 1.30, 2.60],
-        dtype=np.float64,
-    )
+def camera_view(target: np.ndarray, goal: np.ndarray | None = None):
+    """Камера в центре комнаты, смотрит на муху (сцена всегда в кадре).
+
+    Если известна цель, камера наводится на точку МЕЖДУ мухой и целью и
+    берёт широкий угол обзора: иначе зелёная цель уходит за край кадра,
+    и в превью не видно, к чему муха летит.
+    """
+    if goal is not None:
+        # точка фокуса — середина отрезка «муха → цель»
+        focus = 0.5 * (np.asarray(target) + np.asarray(goal))
+        # камера сбоку-сверху относительно направления на цель
+        d = np.asarray(goal) - np.asarray(target)
+        d[2] = 0.0
+        norm = float(np.linalg.norm(d))
+        if norm > 1e-6:
+            d = d / norm
+        else:
+            d = np.array([1.0, 0.0, 0.0])
+        side = np.array([-d[1], d[0], 0.0])
+        eye = focus + side * 1.55 + np.array([0.0, 0.0, 1.05])
+    else:
+        focus = np.asarray(target, dtype=np.float64)
+        eye = np.array(
+            [focus[0] * 0.30 + 1.30, focus[1] * 0.30 - 1.30, 2.60],
+            dtype=np.float64,
+        )
+    eye = np.asarray(eye, dtype=np.float64)
     eye[0] = float(np.clip(eye[0], -1.55, 1.55))
     eye[1] = float(np.clip(eye[1], -1.55, 1.55))
     view = p.computeViewMatrix(
         cameraEyePosition=eye.tolist(),
-        cameraTargetPosition=target.tolist(),
+        cameraTargetPosition=np.asarray(focus, dtype=np.float64).tolist(),
         cameraUpVector=[0.0, 0.0, 1.0],
     )
     proj = p.computeProjectionMatrixFOV(
-        fov=85.0, aspect=WIDTH / HEIGHT, nearVal=0.05, farVal=20.0
+        fov=95.0, aspect=WIDTH / HEIGHT, nearVal=0.05, farVal=20.0
     )
     return view, proj
 
 
-def shoot(env, marker: int, fly_pos: np.ndarray) -> np.ndarray:
+def shoot(env, marker: int, fly_pos: np.ndarray,
+          goal_pos: np.ndarray | None = None) -> np.ndarray:
     """Один кадр: маячок на месте мухи, осветление, рендер, откат."""
     p.resetBasePositionAndOrientation(
         marker, fly_pos.tolist(), [0.0, 0.0, 0.0, 1.0],
         physicsClientId=env.client,
     )
     restore = brighten_scene(env)
-    view, proj = camera_view(fly_pos)
+    view, proj = camera_view(fly_pos, goal_pos)
     _, _, rgba, _, _ = p.getCameraImage(
         width=WIDTH,
         height=HEIGHT,
@@ -268,7 +290,13 @@ def main() -> None:
                 )[0],
                 dtype=np.float64,
             )
-            frame = shoot(env, marker, pos)
+            goal_pos = np.asarray(
+                p.getBasePositionAndOrientation(
+                    env._target_body, physicsClientId=env.client
+                )[0],
+                dtype=np.float64,
+            )
+            frame = shoot(env, marker, pos, goal_pos)
 
             draw_text(
                 frame,
