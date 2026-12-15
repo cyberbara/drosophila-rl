@@ -91,6 +91,14 @@ MAX_EPISODE_STEPS = 600
 APPROACH_COEF = 6.0    # вес награды за сокращение дистанции (за метр)
 HEADING_COEF = 0.02    # вес награды за совпадение курса с направлением на цель
 VELOCITY_COEF = 0.02   # вес награды за совпадение направления движения с курсом
+# Вес награды за совпадение направления ТЯГИ с направлением на цель.
+# Тяга направлена вдоль локальной оси «вверх» тела, поэтому горизонтальное
+# движение муха создаёт наклоном корпуса (тангажем). Награда за курс
+# (HEADING_COEF) измеряет направление НОСА, а наклон корпуса на нос не
+# влияет: муха может идеально направлять нос на цель и при этом лететь
+# назад. Без отдельного сигнала за направление тяги навык «наклонить
+# корпус к цели» не выучивается, и скорость по цели остаётся нулевой.
+THRUST_ALIGN_COEF = 0.05
 STEP_PENALTY = 0.01    # расход энергии за шаг
 TARGET_BONUS = 10.0    # бонус за достижение цели
 FLOOR_PENALTY = 0.02   # штраф за полёт ниже 0.3 м (муха не должна падать)
@@ -657,6 +665,16 @@ class DrosophilaFlyEnv(gym.Env):
         vel_align = self._velocity_alignment(new_pos, new_lin_vel)
         reward += VELOCITY_COEF * vel_align
 
+        # Награда за направление ТЯГИ к цели. Тяга направлена вдоль локальной
+        # оси «вверх» тела, поэтому горизонтальное движение муха создаёт
+        # наклоном корпуса (тангажем). Награда за курс измеряет направление
+        # НОСА, а наклон корпуса горизонтальную проекцию носа не меняет —
+        # муха может идеально направлять нос на цель и одновременно лететь
+        # назад. Этот член даёт прямой обучающий сигнал за навык «наклонить
+        # корпус в сторону цели», без которого скорость по цели нулевая.
+        thrust_align = self._thrust_alignment(new_pos, new_quat)
+        reward += THRUST_ALIGN_COEF * thrust_align
+
         # Муха не должна падать на пол: ниже 0.3 м — штраф.
         if new_pos[2] < 0.3:
             reward -= FLOOR_PENALTY
@@ -911,6 +929,43 @@ class DrosophilaFlyEnv(gym.Env):
         if speed < 0.05:
             return 0.0
         return float(np.clip(np.dot(v / speed, to_target), -1.0, 1.0))
+
+    def _thrust_alignment(self, pos: np.ndarray, quat=None) -> float:
+        """Косинус угла между горизонтальной составляющей ТЯГИ и целью.
+
+        Тяга направлена вдоль локальной оси «вверх» тела. Если корпус
+        наклонён, у тяги появляется горизонтальная составляющая — именно
+        она двигает муху по горизонтали. Возвращает значение в [-1, 1]:
+        +1 — тяга направлена точно на цель, -1 — точно от неё.
+
+        Если корпус почти не наклонён, горизонтальная составляющая тяги
+        близка к нулю и направление не определено — берём 0.
+        """
+        target = np.asarray(
+            p.getBasePositionAndOrientation(self._target_body, physicsClientId=self.client)[0],
+            dtype=np.float64,
+        )
+        to_target = target - np.asarray(pos, dtype=np.float64)
+        planar = np.array([to_target[0], to_target[1]], dtype=np.float64)
+        norm = float(np.linalg.norm(planar))
+        if norm < 1e-6:
+            return 0.0
+        planar /= norm
+
+        if quat is None:
+            quat = p.getBasePositionAndOrientation(
+                self._fly_body, physicsClientId=self.client
+            )[1]
+        rot = _quat_to_matrix(quat)
+        up = rot[:, 2]
+        horiz = np.array([up[0], up[1]], dtype=np.float64)
+        hnorm = float(np.linalg.norm(horiz))
+        if hnorm < 0.05:
+            # корпус почти горизонтален — тяга не даёт горизонтального
+            # движения, направление не определено
+            return 0.0
+        horiz /= hnorm
+        return float(np.clip(np.dot(horiz, planar), -1.0, 1.0))
 
     def _target_distance(self) -> float:
         pos = np.asarray(
