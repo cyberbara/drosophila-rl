@@ -70,6 +70,8 @@ TARGET_RADIUS = 0.12      # радиус мишени (источника зап
 TARGET_VISUAL_RADIUS = 0.26  # визуальный радиус: в кадре 16x16 мишень должна
                             # занимать несколько пикселей, иначе её не видно
 TARGET_REACHED = 0.22     # дистанция, на которой цель считается достигнутой
+TARGET_MIN_DIST = 1.0     # ближе не ставим: цель должна быть «впереди»
+TARGET_MAX_DIST = 3.0     # дальше не ставим: бонус обесценивается дисконтом
 COLUMN_COUNT = 4          # количество статичных колонн
 COLUMN_RADIUS = 0.18
 COLUMN_HEIGHT = 2.6
@@ -79,6 +81,12 @@ THREAT_INTERVAL = 90      # через сколько шагов падает о
 THREAT_MASS = 0.05
 
 MAX_EPISODE_STEPS = 600
+
+# --- Коэффициенты награды -------------------------------------------------
+APPROACH_COEF = 6.0    # вес награды за сокращение дистанции (за метр)
+HEADING_COEF = 0.5     # вес награды за ИЗМЕНЕНИЕ выравнивания по курсу на цель
+STEP_PENALTY = 0.005   # расход энергии за шаг
+TARGET_BONUS = 10.0    # бонус за достижение цели
 
 VISION_SIZE = 16          # разрешение камеры (16x16 на глаз)
 CAMERA_FOV = 100.0
@@ -416,6 +424,7 @@ class DrosophilaFlyEnv(gym.Env):
 
         # Позиция мухи (не ближе 0.45 м к колоннам, иначе спавн внутри
         # колонны даёт мгновенный штраф и обрыв эпизода)
+        pos = np.zeros(3, dtype=np.float64)
         for _ in range(200):
             pos = np.array(
                 [rng.uniform(-1.2, 1.2), rng.uniform(-1.2, 1.2), rng.uniform(0.8, 2.0)]
@@ -427,7 +436,23 @@ class DrosophilaFlyEnv(gym.Env):
             [rng.uniform(-0.08, 0.08), rng.uniform(-0.08, 0.08), 0.0], dtype=np.float64
         )
 
-        # Новая цель (учитывает позицию мухи — не ближе 0.8 м и не вплотную к колонне)
+        # Сначала переносим муху в новую точку, и только потом ставим цель:
+        # иначе цель рассчитывается относительно СТАРОЙ позиции мухи и
+        # расстояние «цель — муха» получается случайным (вплоть до 8 м),
+        # что выходит за горизонт дисконтирования.
+        quat = self._target_quaternion()
+        p.resetBasePositionAndOrientation(
+            self._fly_body, pos.tolist(), list(quat), physicsClientId=self.client
+        )
+        p.resetBaseVelocity(
+            self._fly_body,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            physicsClientId=self.client,
+        )
+
+        # Новая цель (учитывает позицию мухи — не ближе TARGET_MIN_DIST
+        # и не вплотную к колонне)
         self._place_target()
 
         # Ориентируем муху в сторону источника запаха: как живая дрозофила,
@@ -461,6 +486,7 @@ class DrosophilaFlyEnv(gym.Env):
         self._steps = 0
         self._prev_distance = self._target_distance()
         self._prev_odor = self._odor_at(pos)
+        self._prev_heading = self._heading_alignment(pos)
         self._column_touched = False
 
         obs = self._get_obs()
@@ -552,7 +578,7 @@ class DrosophilaFlyEnv(gym.Env):
         hit_column = self._check_column_collision()
         hit_threat = self._check_threat_collision()
 
-        new_pos, _new_quat = p.getBasePositionAndOrientation(
+        new_pos, new_quat = p.getBasePositionAndOrientation(
             self._fly_body, physicsClientId=self.client
         )
         new_pos = np.asarray(new_pos, dtype=np.float64)
@@ -560,16 +586,36 @@ class DrosophilaFlyEnv(gym.Env):
         # --- 7. Награда ----------------------------------------------------
         distance = self._target_distance()
         approach = self._prev_distance - distance
-        reward = 3.0 * approach
+        reward = APPROACH_COEF * approach
+
+        # Промежуточная награда за курс на цель: чем ближе продольная ось
+        # мухи (нос) к направлению на цель, тем больше награда. Без этого
+        # члена связь «разность концентраций на усиках → рыскание» не
+        # обучается: награда за приближение зависит от дистанции, а муха
+        # может её сокращать в любую сторону, и обучающий сигнал за
+        # правильный поворот отсутствует.
+        #
+        # Важно: берётся ИЗМЕНЕНИЕ выравнивания, а не само выравнивание.
+        # Иначе политика может «зависнуть» носом к цели и получать
+        # постоянную награду, ни разу не долетев. Потенциальная форма
+        # (Δ potential) сохраняет оптимальную политику и не даёт
+        # начислять награду за статичное удержание курса.
+        heading = self._heading_alignment(new_pos, new_quat)
+        reward += HEADING_COEF * (heading - self._prev_heading)
+        self._prev_heading = heading
 
         reached = False
         if distance < TARGET_REACHED:
-            reward += 10.0
+            reward += TARGET_BONUS
             reached = True
             self._place_target()
             distance = self._target_distance()
+            # Цель переехала — опорное значение потенциала «курс» надо
+            # пересчитать, иначе следующий шаг получит ложный скачок
+            # награды (курс к новой цели отличается от курса к старой).
+            self._prev_heading = self._heading_alignment(new_pos)
 
-        reward -= 0.01  # расход энергии на каждый шаг
+        reward -= STEP_PENALTY  # расход энергии на каждый шаг
 
         terminated = False
         if hit_wall:
@@ -743,6 +789,33 @@ class DrosophilaFlyEnv(gym.Env):
     #  Вспомогательная логика мира
     # ------------------------------------------------------------------ #
 
+    def _heading_alignment(self, pos: np.ndarray, quat=None) -> float:
+        """Косинус угла между носом мухи и направлением на цель.
+
+        Значение в [-1, 1]: +1 — цель точно по курсу, -1 — точно сзади.
+        Используется как промежуточная награда, задающая градиент по углу
+        рыскания (то есть по направлению разности концентраций на усиках).
+        """
+        target = np.asarray(
+            p.getBasePositionAndOrientation(self._target_body, physicsClientId=self.client)[0],
+            dtype=np.float64,
+        )
+        to_target = target - np.asarray(pos, dtype=np.float64)
+        norm = float(np.linalg.norm(to_target))
+        if norm < 1e-6:
+            return 1.0
+        to_target /= norm
+        # Продольная ось тела (нос) в мировых координатах. Берём реальную
+        # ориентацию тела, а не команду: сервопривод отрабатывает с задержкой,
+        # и по команде выравнивание завышалось бы.
+        if quat is None:
+            quat = p.getBasePositionAndOrientation(
+                self._fly_body, physicsClientId=self.client
+            )[1]
+        rot = _quat_to_matrix(quat)
+        nose = rot[:, 0]
+        return float(np.clip(np.dot(nose, to_target), -1.0, 1.0))
+
     def _target_distance(self) -> float:
         pos = np.asarray(
             p.getBasePositionAndOrientation(self._fly_body, physicsClientId=self.client)[0],
@@ -767,6 +840,11 @@ class DrosophilaFlyEnv(gym.Env):
             # определяет направление, и навигация по запаху становится
             # разрешимой задачей. Высота мухи над целью остаётся свободной
             # — её задаёт вертикальная составляющая управления.
+            #
+            # Дистанция ограничена TARGET_MAX_DIST: при гамме 0.99 горизонт
+            # дисконтирования составляет ~100 шагов, а бонус за достижение
+            # цели дальше этого расстояния обесценивается практически в ноль
+            # (10 * 0.99^300 ≈ 0.05) и не даёт обучающего сигнала.
             pos = np.array(
                 [
                     rng.uniform(-ROOM_X / 2 + 0.4, ROOM_X / 2 - 0.4),
@@ -774,7 +852,11 @@ class DrosophilaFlyEnv(gym.Env):
                     float(np.clip(fly_pos[2] + rng.uniform(-0.6, 0.6), 0.4, ROOM_Z - 0.4)),
                 ]
             )
-            if np.linalg.norm(pos - fly_pos) > 0.8 and not self._too_close_to_column(pos):
+            dist = float(np.linalg.norm(pos - fly_pos))
+            if (
+                TARGET_MIN_DIST <= dist <= TARGET_MAX_DIST
+                and not self._too_close_to_column(pos)
+            ):
                 break
         p.resetBasePositionAndOrientation(
             self._target_body, pos.tolist(), [0.0, 0.0, 0.0, 1.0],

@@ -38,7 +38,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 LOG_STD_MIN = -5.0
-LOG_STD_MAX = 2.0
+LOG_STD_MAX = 0.0  # верхняя граница: std <= 1 рад/с, иначе энтропийный бонус
+                   # раздувает стоимость и политика «размывается»
 
 
 class OpticLobe(nn.Module):
@@ -80,6 +81,7 @@ class MushroomBodies(nn.Module):
         top_k: int = 16,
         eta: float = 0.05,
         decay: float = 0.995,
+        init_scale: float = 0.25,
     ) -> None:
         super().__init__()
         self.input_dim = input_dim
@@ -87,21 +89,43 @@ class MushroomBodies(nn.Module):
         self.top_k = top_k
         self.eta = eta
         self.decay = decay
+        self.init_scale = init_scale
 
-        # Ассоциативная память (обучается только по правилу Хебба)
+        # Ассоциативная память (обучается только по правилу Хебба).
+        # Инициализация — НЕ нулевая: при нулевых весах «драйв» памяти
+        # тождественно нулевой, пост-синаптическая активность равна нулю и
+        # правило ΔW = η·(pre⊗post)·mod никогда не срабатывает (мёртвая
+        # память). Небольшие случайные синапсы — естественная точка отсчёта
+        # для ассоциативного обучения.
         self.register_buffer("hebb_weights", torch.zeros(n_kenyon, input_dim))
         self.register_buffer("hebb_bias", torch.zeros(n_kenyon))
+        self._init_memory()
 
         # Проекция для градиентного пути (обычная обучаемая матрица)
         self.input_proj = nn.Linear(input_dim, n_kenyon)
 
+        # Усиление обонятельного входа. Концентрации у усиков порядка
+        # 0.05-0.3, тогда как зрение и проприоцепция дают величины порядка 1.
+        # Без усиления обонятельный канал тонет в шуме остальных входов, и
+        # сеть не выделяет разность концентраций — сигнал азимута.
+        self.register_buffer("olfaction_gain", torch.tensor(5.0))
+
     # ------------------------------------------------------------------ #
 
-    def reset_memory(self) -> None:
-        """Сброс ассоциативной памяти (новый эпизод)."""
+    def _init_memory(self) -> None:
+        """Случайная инициализация синапсов гемисферической памяти."""
         with torch.no_grad():
-            self.hebb_weights.zero_()
-            self.hebb_bias.zero_()
+            self.hebb_weights.normal_(0.0, self.init_scale)
+            self.hebb_bias.normal_(0.0, self.init_scale * 0.5)
+
+    def reset_memory(self) -> None:
+        """Сброс ассоциативной памяти (новый эпизод).
+
+        Память обнуляется не в нули, а переинициализируется случайными
+        синапсами: иначе после сброса «драйв» памяти тождественно нулевой
+        и Hebbian-обновление в новом эпизоде невозможно.
+        """
+        self._init_memory()
 
     def memory_norm(self) -> float:
         """Норма Hebbian-весов — для диагностики пластичности."""
@@ -118,11 +142,12 @@ class MushroomBodies(nn.Module):
         olfaction: (B, input_dim)
         modulator: (B,) — сигнал (награда/штраф) с предыдущего шага.
 
-        Возвращает (sparse, drive):
-          sparse — разреженная активность 128 нейронов Кеньона (Top-K);
-          drive  — «драйв» памяти (128) — сохраняется при сборе траектории,
-                   чтобы в фазе обновления PPO пересчёт был точным.
+        Возвращает (memory_feat, drive):
+          memory_feat — выход в центральный комплекс (128);
+          drive       — «драйв» памяти (128), сохраняется при сборе траектории,
+                        чтобы в фазе обновления PPO пересчёт был точным.
         """
+        olfaction = olfaction * self.olfaction_gain
         # Снимок памяти для дифференцируемого пути: in-place правка буферов ниже
         # не должна ломать граф вычислений (иначе autograd ругается).
         w = self.hebb_weights.detach().clone()
@@ -133,14 +158,15 @@ class MushroomBodies(nn.Module):
         # поэтому траектория Hebbian-обновления воспроизводима).
         post = self._sparsify(torch.relu(drive))
 
-        # Выход в центральный комплекс: разреженная память + градиентный путь.
-        activation = torch.relu(drive) + torch.relu(self.input_proj(olfaction))
-        sparse = self._sparsify(activation)
+        # Выход в центральный комплекс: разреженная активность Кеньонов +
+        # плотная градиентная ветвь. Разреживание (Top-K) применяется ТОЛЬКО
+        # к кеноновской ветви: иначе оно обнуляет почти весь градиент по
+        # обучаемой проекции обоняния и сеть почти не учится.
+        memory_feat = post + torch.relu(self.input_proj(olfaction))
 
         # --- Hebbian plasticity, без градиентов --------------------------
         with torch.no_grad():
             pre = olfaction.detach()
-            post = sparse.detach()
             mod = modulator.detach().view(-1, 1, 1)
             # ΔW = η · (post ⊗ pre) · modulator
             delta = self.eta * post.unsqueeze(-1) * pre.unsqueeze(1) * mod
@@ -154,10 +180,11 @@ class MushroomBodies(nn.Module):
             self.hebb_weights.clamp_(-1.0, 1.0)
             self.hebb_bias.clamp_(-1.0, 1.0)
 
-        return sparse, drive
+        return memory_feat, drive
 
     def read_drive(self, olfaction: torch.Tensor) -> torch.Tensor:
         """Прочитать «драйв» памяти БЕЗ Hebbian-обновления (read-only режим)."""
+        olfaction = olfaction * self.olfaction_gain
         w = self.hebb_weights.detach().clone()
         b = self.hebb_bias.detach().clone()
         return F.linear(olfaction, w, b)
@@ -172,8 +199,11 @@ class MushroomBodies(nn.Module):
         olfaction: (..., input_dim), drive: (..., n_kenyon) — драйв памяти,
         зафиксированный при сборе траектории.
         """
-        activation = torch.relu(drive) + torch.relu(self.input_proj(olfaction))
-        return self._sparsify(activation)
+        olfaction = olfaction * self.olfaction_gain
+        memory_feat = self._sparsify(torch.relu(drive)) + torch.relu(
+            self.input_proj(olfaction)
+        )
+        return memory_feat
 
     def _sparsify(self, activation: torch.Tensor) -> torch.Tensor:
         """Top-K разреживание: оставляем только K самых активных нейронов."""
@@ -196,7 +226,7 @@ class CentralComplex(nn.Module):
         self.n_actions = n_actions
         self.gru = nn.GRUCell(input_dim, hidden_dim)
         self.actor_mean = nn.Linear(hidden_dim, n_actions)
-        self.actor_log_std = nn.Parameter(torch.full((n_actions,), -0.5))
+        self.actor_log_std = nn.Parameter(torch.full((n_actions,), -0.8))
         self.critic = nn.Linear(hidden_dim, 1)
 
     def forward(
@@ -237,11 +267,19 @@ class DrosophilaBrain(nn.Module):
         self.mushroom_bodies = MushroomBodies(
             input_dim=olfaction_dim, n_kenyon=n_kenyon, top_k=top_k, eta=eta
         )
+        # Латерализация обоняния: разность концентраций на усиках — это
+        # азимут на источник, и сумма — общий уровень (близость). Биологически
+        # это работа антеннальной лобусы: сравнение сигналов двух усиков
+        # до подачи в грибовидные тела. Математически сеть получает готовую
+        # разность вместо того, чтобы выводить её из двух отдельных входов.
+        self.lateralization = nn.Sequential(
+            nn.Linear(3, 16), nn.LayerNorm(16), nn.Tanh()
+        )
         self.proprio_proj = nn.Sequential(
             nn.Linear(proprio_dim, 32), nn.LayerNorm(32), nn.Tanh()
         )
         self.central_complex = CentralComplex(
-            input_dim=optic_dim + n_kenyon + 32,
+            input_dim=optic_dim + n_kenyon + 32 + 16,
             hidden_dim=hidden_dim,
             n_actions=n_actions,
         )
@@ -269,18 +307,25 @@ class DrosophilaBrain(nn.Module):
         drive!=None -> точный пересчёт по сохранённому состоянию (обучение).
         """
         vision_feat = self.optic_lobe(obs["vision"])
+        olf = obs["olfaction"]
         if drive is None:
             if modulator is None:
                 modulator = torch.zeros(
                     obs["olfaction"].shape[0], device=obs["olfaction"].device
                 )
-            memory_feat, _ = self.mushroom_bodies(obs["olfaction"], modulator)
+            memory_feat, _ = self.mushroom_bodies(olf, modulator)
         else:
-            memory_feat = self.mushroom_bodies.forward_with_memory(
-                obs["olfaction"], drive
-            )
+            memory_feat = self.mushroom_bodies.forward_with_memory(olf, drive)
         proprio_feat = self.proprio_proj(obs["proprioception"])
-        return torch.cat([vision_feat, memory_feat, proprio_feat], dim=-1)
+
+        # Латерализация: (c_left - c_right, c_left + c_right, градиент).
+        # Разность кодирует азимут на источник, сумма — близость к нему.
+        c_left = olf[..., 0:1]
+        c_right = olf[..., 1:2]
+        lat_feat = self.lateralization(
+            torch.cat([c_left - c_right, c_left + c_right, olf[..., 2:3]], dim=-1)
+        )
+        return torch.cat([vision_feat, memory_feat, proprio_feat, lat_feat], dim=-1)
 
     def forward(
         self,
@@ -345,10 +390,18 @@ class DrosophilaBrain(nn.Module):
 
         Returns: action, log_prob, value, hidden, mu, drive
         """
-        vision_feat = self.optic_lobe(obs["vision"])
         memory_feat, drive = self.mushroom_bodies(obs["olfaction"], modulator)
+        vision_feat = self.optic_lobe(obs["vision"])
         proprio_feat = self.proprio_proj(obs["proprioception"])
-        features = torch.cat([vision_feat, memory_feat, proprio_feat], dim=-1)
+        olf = obs["olfaction"]
+        c_left = olf[..., 0:1]
+        c_right = olf[..., 1:2]
+        lat_feat = self.lateralization(
+            torch.cat([c_left - c_right, c_left + c_right, olf[..., 2:3]], dim=-1)
+        )
+        features = torch.cat(
+            [vision_feat, memory_feat, proprio_feat, lat_feat], dim=-1
+        )
         mu, log_std, value, hidden = self.central_complex(features, hidden)
 
         if deterministic:
