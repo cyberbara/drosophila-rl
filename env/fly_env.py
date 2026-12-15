@@ -9,13 +9,22 @@ DrosophilaFlyEnv — лёгкая 3D-среда для полёта дрозоф
                     вектор гравитации в локальной системе координат мухи (3).
 
 Управление (4 непрерывных значения в [-1, 1]):
-    a[0] — тяга вдоль локальной оси «вверх» (позволяет лететь вперёд, наклоняя корпус);
-    a[1] — момент рыскания (yaw);
-    a[2] — момент крена (roll);
-    a[3] — момент тангажа (pitch).
+    a[0] — тяга (вверх/вниз);
+    a[1] — рыскание (yaw);
+    a[2] — крен (roll);
+    a[3] — тангаж (pitch).
 
-Физика специально облегчена: вместо взмахов крыльев используется вектор тяги,
-линейное/угловое демпфирование имитирует сопротивление воздуха.
+Физика полёта (облегчённая, «вектор тяги»):
+  * Тяга прикладывается вдоль локальной оси «вверх» тела. Её величина
+    автоматически компенсирует вес при наклоне (T = m·g / cos θ), поэтому
+    наклон корпуса не роняет муху, а разворачивает тягу в горизонталь —
+    ровно как у настоящей дрозофилы.
+  * Ориентация тела не «плавает» в физике: roll/pitch/yaw задаются
+    кинематически (команды мускулов), а PyBullet-тело держит заданную
+    ориентацию сервоприводом (управление скоростью вращения). Это убирает
+    «переворачивание» корпуса и делает управление обучаемым, при этом
+    поступательное движение, гравитация, столкновения и демпфирование
+    остаются полностью физическими.
 """
 
 from __future__ import annotations
@@ -37,12 +46,29 @@ ROOM_Y = 4.0          # размер комнаты по Y, м
 ROOM_Z = 3.0          # высота комнаты (пол -> потолок), м
 WALL_THICKNESS = 0.1  # толщина стен, м
 
-FLY_RADIUS = 0.02     # радиус «тела» мухи, м
+FLY_RADIUS = 0.02     # радиус «тела» мухи (коллизия), м
+FLY_VISUAL_RADIUS = 0.010  # визуальный радиус тела — меньше, чтобы камера
+                          # глаза не оказалась внутри собственного тела
 FLY_MASS = 0.0015     # масса мухи, кг (по-настоящему лёгкая)
-THRUST_SCALE = 0.045  # максимальная сила тяги, Н
-TORQUE_SCALE = 6.0e-6 # максимальный момент, Н·м
+
+GRAVITY = 9.81        # м/с²
+THRUST_SPAN = 0.006   # диапазон управляемой тяги (вверх/вниз), Н
+MAX_THRUST = 0.040    # предел полной тяги, Н
+RATE_SCALE = 3.5      # максимальная угловая скорость от команды, рад/с
+MAX_TILT = 0.45       # предел наклона корпуса, рад (~26°)
+SERVO_GAIN = 30.0     # усиление сервопривода ориентации, 1/с
+MAX_SPEED = 1.6       # предел линейной скорости, м/с
+MAX_SPIN = 12.0       # предел угловой скорости, рад/с
+
+# Поле запаха: концентрация C(d) = 1 / (1 + (d / ODOR_D0)^2).
+# ODOR_D0 подобран так, чтобы перепад между левым и правым усиком
+# уверенно читался на дистанциях 1-3 м (см. scripts/analyze_odor.py):
+# без этого направляющего сигнала «запах» не даёт направления к цели.
+ODOR_D0 = 0.45        # радиус «запахового пятна», м
 
 TARGET_RADIUS = 0.12      # радиус мишени (источника запаха), м
+TARGET_VISUAL_RADIUS = 0.16  # визуальный радиус: в кадре 16x16 мишень должна
+                            # занимать несколько пикселей, иначе её не видно
 TARGET_REACHED = 0.22     # дистанция, на которой цель считается достигнутой
 COLUMN_COUNT = 4          # количество статичных колонн
 COLUMN_RADIUS = 0.18
@@ -59,10 +85,14 @@ CAMERA_FOV = 100.0
 CAMERA_NEAR = 0.01
 CAMERA_FAR = 12.0
 
-# Локальные смещения «глаз» относительно центра тела (X — вперёд, Y — влево, Z — вверх)
-LEFT_EYE_OFFSET = np.array([0.020, 0.012, 0.008], dtype=np.float64)
-RIGHT_EYE_OFFSET = np.array([0.020, -0.012, 0.008], dtype=np.float64)
-ANTENNA_OFFSETS = (np.array([0.02, 0.02, 0.0]), np.array([0.02, -0.02, 0.0]))
+# Локальные смещения «глаз» относительно центра тела (X — вперёд, Y — влево, Z — вверх).
+# Смещения вынесены за пределы тела мухи, иначе камера оказывается внутри
+# собственной геометрии и видит одноцветную кашу вместо сцены.
+LEFT_EYE_OFFSET = np.array([0.055, 0.030, 0.012], dtype=np.float64)
+RIGHT_EYE_OFFSET = np.array([0.055, -0.030, 0.012], dtype=np.float64)
+# Усики разнесены широко (как у дрозофилы): разница концентраций на левом
+# и правом усике и есть сигнал направления к источнику запаха.
+ANTENNA_OFFSETS = (np.array([0.03, 0.06, 0.0]), np.array([0.03, -0.06, 0.0]))
 
 
 def _quat_to_matrix(quat: Tuple[float, float, float, float]) -> np.ndarray:
@@ -76,6 +106,40 @@ def _quat_to_matrix(quat: Tuple[float, float, float, float]) -> np.ndarray:
         ],
         dtype=np.float64,
     )
+
+
+def _quat_mul(
+    a: Tuple[float, float, float, float], b: Tuple[float, float, float, float]
+) -> Tuple[float, float, float, float]:
+    """Произведение кватернионов (x, y, z, w)."""
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    )
+
+
+def _quat_conj(q: Tuple[float, float, float, float]) -> Tuple[float, float, float, float]:
+    return (-q[0], -q[1], -q[2], q[3])
+
+
+def _quat_error_vector(
+    target: Tuple[float, float, float, float], current: Tuple[float, float, float, float]
+) -> np.ndarray:
+    """Вектор осевого угла (мировые оси), который поворачивает current в target."""
+    q = _quat_mul(target, _quat_conj(current))
+    x, y, z, w = q
+    if w < 0.0:  # выбираем кратчайшую дугу
+        x, y, z, w = -x, -y, -z, -w
+    vec = np.array([x, y, z], dtype=np.float64)
+    norm = float(np.linalg.norm(vec))
+    if norm < 1e-9:
+        return np.zeros(3, dtype=np.float64)
+    angle = 2.0 * math.atan2(norm, float(np.clip(w, -1.0, 1.0)))
+    return vec / norm * angle
 
 
 class DrosophilaFlyEnv(gym.Env):
@@ -127,6 +191,9 @@ class DrosophilaFlyEnv(gym.Env):
         self._wall_bodies: list[int] = []
         self._column_bodies: list[int] = []
 
+        # Кинематическая ориентация: roll, pitch, yaw (рад)
+        self._attitude = np.zeros(3, dtype=np.float64)
+
         self._connect()
 
     # ------------------------------------------------------------------ #
@@ -143,7 +210,7 @@ class DrosophilaFlyEnv(gym.Env):
         p.setAdditionalSearchPath(
             pybullet_data.getDataPath(), physicsClientId=self.client
         )
-        p.setGravity(0.0, 0.0, -9.81, physicsClientId=self.client)
+        p.setGravity(0.0, 0.0, -GRAVITY, physicsClientId=self.client)
         p.setPhysicsEngineParameter(
             fixedTimeStep=1.0 / 120.0,
             numSubSteps=2,
@@ -246,7 +313,7 @@ class DrosophilaFlyEnv(gym.Env):
         )
         visual = p.createVisualShape(
             p.GEOM_SPHERE,
-            radius=TARGET_RADIUS,
+            radius=TARGET_VISUAL_RADIUS,
             rgbaColor=(0.15, 0.9, 0.25, 1.0),
             physicsClientId=self.client,
         )
@@ -264,7 +331,7 @@ class DrosophilaFlyEnv(gym.Env):
         )
         visual = p.createVisualShape(
             p.GEOM_SPHERE,
-            radius=FLY_RADIUS,
+            radius=FLY_VISUAL_RADIUS,
             rgbaColor=(0.85, 0.25, 0.35, 1.0),
             physicsClientId=self.client,
         )
@@ -278,8 +345,8 @@ class DrosophilaFlyEnv(gym.Env):
         p.changeDynamics(
             self._fly_body,
             -1,
-            linearDamping=0.45,
-            angularDamping=0.85,
+            linearDamping=0.35,
+            angularDamping=0.90,
             restitution=0.0,
             physicsClientId=self.client,
         )
@@ -292,6 +359,38 @@ class DrosophilaFlyEnv(gym.Env):
         if not hasattr(self, "_np_rng"):
             self._np_rng = np.random.default_rng(self._seed)
         return self._np_rng
+
+    # ------------------------------------------------------------------ #
+    #  Ориентация: кинематические команды + сервопривод
+    # ------------------------------------------------------------------ #
+
+    def _target_quaternion(self) -> Tuple[float, float, float, float]:
+        """Кватернион из commanded roll/pitch/yaw (XYZ-интринсивный порядок)."""
+        roll, pitch, yaw = self._attitude
+        return p.getQuaternionFromEuler([roll, pitch, yaw])
+
+    def _apply_attitude_servo(self) -> None:
+        """Держим тело в заданной ориентации, задавая угловую скорость.
+
+        Так корпус не «переворачивается» от случайных возмущений, а управление
+        остаётся предсказуемым; при этом столкновения и поступательное
+        движение считаются штатной физикой PyBullet.
+        """
+        pos, quat = p.getBasePositionAndOrientation(
+            self._fly_body, physicsClientId=self.client
+        )
+        lin_vel, _ang_vel = p.getBaseVelocity(self._fly_body, physicsClientId=self.client)
+        err = _quat_error_vector(self._target_quaternion(), quat)
+        omega = err * SERVO_GAIN
+        spin = float(np.linalg.norm(omega))
+        if spin > MAX_SPIN:
+            omega = omega * (MAX_SPIN / spin)
+        p.resetBaseVelocity(
+            self._fly_body,
+            list(lin_vel),
+            list(omega),
+            physicsClientId=self.client,
+        )
 
     # ------------------------------------------------------------------ #
     #  Gym API
@@ -314,9 +413,16 @@ class DrosophilaFlyEnv(gym.Env):
         pos = np.array(
             [rng.uniform(-1.2, 1.2), rng.uniform(-1.2, 1.2), rng.uniform(0.8, 2.0)]
         )
-        quat = p.getQuaternionFromEuler(
-            [rng.uniform(-0.6, 0.6), rng.uniform(-0.6, 0.6), rng.uniform(-math.pi, math.pi)]
+        # Начальный наклон небольшой (корпус почти горизонтален)
+        self._attitude = np.array(
+            [
+                rng.uniform(-0.08, 0.08),
+                rng.uniform(-0.08, 0.08),
+                rng.uniform(-math.pi, math.pi),
+            ],
+            dtype=np.float64,
         )
+        quat = self._target_quaternion()
         p.resetBasePositionAndOrientation(
             self._fly_body, pos.tolist(), list(quat), physicsClientId=self.client
         )
@@ -346,71 +452,96 @@ class DrosophilaFlyEnv(gym.Env):
     ) -> Tuple[Dict[str, np.ndarray], float, bool, bool, Dict[str, Any]]:
         action = np.clip(np.asarray(action, dtype=np.float64).reshape(-1), -1.0, 1.0)
 
+        # --- 1. Обновляем кинематическую ориентацию -----------------------
+        # a[1] — рыскание, a[2] — крен, a[3] — тангаж (рад/с)
+        self._attitude[2] += action[1] * RATE_SCALE / 120.0
+        self._attitude[0] = float(np.clip(
+            self._attitude[0] + action[2] * RATE_SCALE / 120.0, -MAX_TILT, MAX_TILT
+        ))
+        self._attitude[1] = float(np.clip(
+            self._attitude[1] + action[3] * RATE_SCALE / 120.0, -MAX_TILT, MAX_TILT
+        ))
+
         pos, quat = p.getBasePositionAndOrientation(
             self._fly_body, physicsClientId=self.client
         )
         rot = _quat_to_matrix(quat)
 
-        # --- тяга вдоль локальной оси «вверх» ------------------------------
-        thrust_dir = rot[:, 2]  # локальный Z в мировых координатах
-        force = thrust_dir * (action[0] * THRUST_SCALE)
+        # --- 2. Тяга ------------------------------------------------------
+        # Тяга направлена вдоль локальной оси «вверх»; её величина сама
+        # компенсирует вес при наклоне, поэтому наклон даёт горизонтальную
+        # тягу вместо падения.
+        up = rot[:, 2]
+        cos_tilt = float(np.clip(up[2], 0.30, 1.0))
+        weight = FLY_MASS * GRAVITY
+        thrust = min(weight / cos_tilt + action[0] * THRUST_SPAN, MAX_THRUST)
+        force = up * thrust
+        # ВАЖНО: при WORLD_FRAME точка приложения задаётся в мировых
+        # координатах. Если указать [0,0,0], сила «приложится» к мировому
+        # началу координат и создаст чудовищный момент: тело начнёт вращаться
+        # и летать по кругу. Прикладываем силу в центре тела.
         p.applyExternalForce(
             self._fly_body,
             -1,
             forceObj=force.tolist(),
-            posObj=[0.0, 0.0, 0.0],
-            flags=p.LINK_FRAME,
+            posObj=list(pos),
+            flags=p.WORLD_FRAME,
             physicsClientId=self.client,
         )
 
-        # --- моменты: yaw (Y), roll (X), pitch (Z) в локальной системе -----
-        torque = np.array(
-            [action[2] * TORQUE_SCALE, action[1] * TORQUE_SCALE, action[3] * TORQUE_SCALE],
-            dtype=np.float64,
-        )
-        p.applyExternalTorque(
-            self._fly_body,
-            -1,
-            torqueObj=torque.tolist(),
-            flags=p.LINK_FRAME,
-            physicsClientId=self.client,
-        )
-
-        # --- лёгкий «ветер» (шумовая сила) --------------------------------
+        # --- 3. Лёгкий «ветер» (шумовая сила) ----------------------------
         rng = self._rng()
-        wind = rng.normal(0.0, 0.0006, size=3)
+        wind = rng.normal(0.0, 0.0004, size=3)
         p.applyExternalForce(
             self._fly_body,
             -1,
             forceObj=wind.tolist(),
-            posObj=[0.0, 0.0, 0.0],
-            flags=p.LINK_FRAME,
+            posObj=list(pos),
+            flags=p.WORLD_FRAME,
             physicsClientId=self.client,
         )
 
+        # --- 4. Сервопривод ориентации + шаг физики -----------------------
+        self._apply_attitude_servo()
         p.stepSimulation(physicsClientId=self.client)
+
+        # Ограничение энергии: не даём мухе разогнаться настолько, чтобы
+        # проскочить сквозь стену (защита от туннелирования).
+        lin_vel, ang_vel = p.getBaseVelocity(self._fly_body, physicsClientId=self.client)
+        lin = np.asarray(lin_vel, dtype=np.float64)
+        ang = np.asarray(ang_vel, dtype=np.float64)
+        speed = float(np.linalg.norm(lin))
+        if speed > MAX_SPEED:
+            lin = lin * (MAX_SPEED / speed)
+        spin = float(np.linalg.norm(ang))
+        if spin > MAX_SPIN:
+            ang = ang * (MAX_SPIN / spin)
+        p.resetBaseVelocity(
+            self._fly_body, lin.tolist(), ang.tolist(), physicsClientId=self.client
+        )
+
         self._steps += 1
 
-        # --- угроза --------------------------------------------------------
+        # --- 5. Угроза ----------------------------------------------------
         self._threat_timer -= 1
         if self._threat_timer <= 0:
             self._spawn_threat()
         self._update_threat()
 
-        # --- контакты ------------------------------------------------------
+        # --- 6. Контакты --------------------------------------------------
         hit_wall = self._check_wall_collision()
         hit_column = self._check_column_collision()
         hit_threat = self._check_threat_collision()
 
-        new_pos, new_quat = p.getBasePositionAndOrientation(
+        new_pos, _new_quat = p.getBasePositionAndOrientation(
             self._fly_body, physicsClientId=self.client
         )
         new_pos = np.asarray(new_pos, dtype=np.float64)
 
-        # --- награда -------------------------------------------------------
+        # --- 7. Награда ----------------------------------------------------
         distance = self._target_distance()
         approach = self._prev_distance - distance
-        reward = 1.2 * approach
+        reward = 3.0 * approach
 
         reached = False
         if distance < TARGET_REACHED:
@@ -419,7 +550,7 @@ class DrosophilaFlyEnv(gym.Env):
             self._place_target()
             distance = self._target_distance()
 
-        reward -= 0.02  # расход энергии на каждый шаг
+        reward -= 0.01  # расход энергии на каждый шаг
 
         terminated = False
         if hit_wall:
@@ -434,9 +565,12 @@ class DrosophilaFlyEnv(gym.Env):
         truncated = self._steps >= self.max_steps
 
         self._prev_distance = distance
+
+        # Наблюдение считаем ДО обновления _prev_odor: иначе «градиент запаха»
+        # всегда был бы нулём (сравнение с самим собой).
+        obs = self._get_obs()
         self._prev_odor = self._odor_at(new_pos)
 
-        obs = self._get_obs()
         info = self._info()
         info.update(
             {
@@ -511,7 +645,7 @@ class DrosophilaFlyEnv(gym.Env):
             dtype=np.float64,
         )
         d = float(np.linalg.norm(target - pos))
-        return 1.0 / (1.0 + (d / 0.8) ** 2)
+        return 1.0 / (1.0 + (d / ODOR_D0) ** 2)
 
     def _olfaction(self, pos: np.ndarray, rot: np.ndarray) -> np.ndarray:
         left_ant = pos + rot @ ANTENNA_OFFSETS[0]
@@ -543,7 +677,7 @@ class DrosophilaFlyEnv(gym.Env):
         rot_T = rot.T
         lin_local = rot_T @ lin
         ang_local = rot_T @ ang
-        gravity_local = rot_T @ np.array([0.0, 0.0, -9.81])
+        gravity_local = rot_T @ np.array([0.0, 0.0, -GRAVITY])
 
         return np.concatenate([lin_local, ang_local, gravity_local])
 
@@ -564,6 +698,11 @@ class DrosophilaFlyEnv(gym.Env):
 
     def _place_target(self) -> None:
         rng = self._rng()
+        fly_pos = np.asarray(
+            p.getBasePositionAndOrientation(self._fly_body, physicsClientId=self.client)[0],
+            dtype=np.float64,
+        )
+        pos = np.array([0.0, 0.0, 1.0])
         for _ in range(50):
             pos = np.array(
                 [
@@ -571,10 +710,6 @@ class DrosophilaFlyEnv(gym.Env):
                     rng.uniform(-ROOM_Y / 2 + 0.4, ROOM_Y / 2 - 0.4),
                     rng.uniform(0.4, ROOM_Z - 0.4),
                 ]
-            )
-            fly_pos = np.asarray(
-                p.getBasePositionAndOrientation(self._fly_body, physicsClientId=self.client)[0],
-                dtype=np.float64,
             )
             if np.linalg.norm(pos - fly_pos) > 0.8:
                 break

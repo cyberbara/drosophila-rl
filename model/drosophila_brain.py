@@ -12,9 +12,17 @@ DrosophilaBrain — гибридная архитектура мозга дро�
 
        ΔW = η · (pre ⊗ post) · modulator
 
-   где `pre` — вход (обоняние), `post` — активация нейронов Кеньона,
+   где `pre` — вход (обоняние), `post` — активность нейронов Кеньона,
    `modulator` — сигнал награды/штрафа с предыдущего шага.
    Матрица `hebb_weights` живёт как состояние эпизода и сбрасывается при `done`.
+
+   Разделение ролей (важно для корректности PPO):
+     * `hebb_weights` — «быстрые» веса: учатся по Хеббу в онлайне, без градиентов;
+     * `input_proj` — «медленные» веса: обычная обучаемая проекция обоняния,
+       по которой в PPO идёт градиент.
+   Чтобы пересчёт лог-вероятностей в фазе обновления был точным, «драйв» памяти
+   (`drive`), посчитанный при сборе траектории, сохраняется и подаётся явно:
+   `forward_with_memory()` не трогает Hebbian-веса и даёт тот же вход в GRU.
 
 3. **Central Complex (центральный комплекс)** — рекуррентный `nn.GRUCell`,
    объединяет выходы CNN, грибовидных тел и проприоцепцию, удерживает
@@ -71,7 +79,7 @@ class MushroomBodies(nn.Module):
         n_kenyon: int = 128,
         top_k: int = 16,
         eta: float = 0.05,
-        decay: float = 0.999,
+        decay: float = 0.995,
     ) -> None:
         super().__init__()
         self.input_dim = input_dim
@@ -95,40 +103,75 @@ class MushroomBodies(nn.Module):
             self.hebb_weights.zero_()
             self.hebb_bias.zero_()
 
+    def memory_norm(self) -> float:
+        """Норма Hebbian-весов — для диагностики пластичности."""
+        return float(self.hebb_weights.detach().norm())
+
+    # ------------------------------------------------------------------ #
+
     def forward(
         self, olfaction: torch.Tensor, modulator: torch.Tensor
-    ) -> torch.Tensor:
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
+        Онлайн-шаг: чтение памяти + Hebbian-обновление.
+
         olfaction: (B, input_dim)
         modulator: (B,) — сигнал (награда/штраф) с предыдущего шага.
 
-        Возвращает (B, n_kenyon) — активации нейронов Кеньона (разреженные).
+        Возвращает (sparse, drive):
+          sparse — разреженная активность 128 нейронов Кеньона (Top-K);
+          drive  — «драйв» памяти (128) — сохраняется при сборе траектории,
+                   чтобы в фазе обновления PPO пересчёт был точным.
         """
-        # --- Хеббовское обновление (без градиентов) -----------------------
+        # Снимок памяти для дифференцируемого пути: in-place правка буферов ниже
+        # не должна ломать граф вычислений (иначе autograd ругается).
+        w = self.hebb_weights.detach().clone()
+        b = self.hebb_bias.detach().clone()
+
+        drive = F.linear(olfaction, w, b)
+        # Пост-синаптическая активность памяти (не зависит от медленных весов,
+        # поэтому траектория Hebbian-обновления воспроизводима).
+        post = self._sparsify(torch.relu(drive))
+
+        # Выход в центральный комплекс: разреженная память + градиентный путь.
+        activation = torch.relu(drive) + torch.relu(self.input_proj(olfaction))
+        sparse = self._sparsify(activation)
+
+        # --- Hebbian plasticity, без градиентов --------------------------
         with torch.no_grad():
             pre = olfaction.detach()
-            # post-синаптическая активность текущего шага
-            drive = F.linear(pre, self.hebb_weights, self.hebb_bias)
-            drive = torch.relu(drive)
-            post = self._sparsify(drive)
-
-            # ΔW = eta * (pre ⊗ post) * modulator
-            delta = (
-                self.eta
-                * post.unsqueeze(-1)                       # (B, K, 1)
-                * pre.unsqueeze(1)                        # (B, 1, D)
-                * modulator.detach().view(-1, 1, 1)       # (B, 1, 1)
-            )
-            self.hebb_weights.mul_(self.decay)
-            self.hebb_bias.mul_(self.decay)
-            self.hebb_weights.add_(delta.mean(dim=0))
-            self.hebb_bias.add_(delta.mean(dim=0).mean(dim=-1))
+            post = sparse.detach()
+            mod = modulator.detach().view(-1, 1, 1)
+            # ΔW = η · (post ⊗ pre) · modulator
+            delta = self.eta * post.unsqueeze(-1) * pre.unsqueeze(1) * mod
+            # сворачиваем батч-ось: память общая для всей «серии»
+            delta = delta.sum(dim=0)
+            self.hebb_weights.mul_(self.decay).add_(delta)
+            # смещение: Δb = η · post · modulator
+            db = self.eta * (post * modulator.detach().view(-1, 1)).sum(dim=0)
+            self.hebb_bias.mul_(self.decay).add_(db)
             # нормировка, чтобы веса не разрастались
             self.hebb_weights.clamp_(-1.0, 1.0)
             self.hebb_bias.clamp_(-1.0, 1.0)
 
-        # --- активация для дальнейшего использования ----------------------
-        drive = F.linear(olfaction, self.hebb_weights, self.hebb_bias)
+        return sparse, drive
+
+    def read_drive(self, olfaction: torch.Tensor) -> torch.Tensor:
+        """Прочитать «драйв» памяти БЕЗ Hebbian-обновления (read-only режим)."""
+        w = self.hebb_weights.detach().clone()
+        b = self.hebb_bias.detach().clone()
+        return F.linear(olfaction, w, b)
+
+    def forward_with_memory(
+        self,
+        olfaction: torch.Tensor,
+        drive: torch.Tensor,
+    ) -> torch.Tensor:
+        """Пересчёт по сохранённому состоянию памяти (без Hebbian-обновления).
+
+        olfaction: (..., input_dim), drive: (..., n_kenyon) — драйв памяти,
+        зафиксированный при сборе траектории.
+        """
         activation = torch.relu(drive) + torch.relu(self.input_proj(olfaction))
         return self._sparsify(activation)
 
@@ -187,6 +230,8 @@ class DrosophilaBrain(nn.Module):
         super().__init__()
         self.hidden_dim = hidden_dim
         self.n_actions = n_actions
+        self.olfaction_dim = olfaction_dim
+        self.n_kenyon = n_kenyon
 
         self.optic_lobe = OpticLobe(out_dim=optic_dim)
         self.mushroom_bodies = MushroomBodies(
@@ -203,12 +248,39 @@ class DrosophilaBrain(nn.Module):
 
     # ------------------------------------------------------------------ #
 
-    def initial_hidden(self, batch_size: int = 1, device: Optional[torch.device] = None) -> torch.Tensor:
+    def initial_hidden(
+        self, batch_size: int = 1, device: Optional[torch.device] = None
+    ) -> torch.Tensor:
         return torch.zeros(batch_size, self.hidden_dim, device=device)
 
     def reset_episode(self) -> None:
         """Сброс хеббовской памяти при завершении эпизода."""
         self.mushroom_bodies.reset_memory()
+
+    def features(
+        self,
+        obs: Dict[str, torch.Tensor],
+        modulator: Optional[torch.Tensor] = None,
+        drive: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Сборка входа центрального комплекса.
+
+        drive=None  -> чтение «живой» памяти с Hebbian-обновлением (онлайн);
+        drive!=None -> точный пересчёт по сохранённому состоянию (обучение).
+        """
+        vision_feat = self.optic_lobe(obs["vision"])
+        if drive is None:
+            if modulator is None:
+                modulator = torch.zeros(
+                    obs["olfaction"].shape[0], device=obs["olfaction"].device
+                )
+            memory_feat, _ = self.mushroom_bodies(obs["olfaction"], modulator)
+        else:
+            memory_feat = self.mushroom_bodies.forward_with_memory(
+                obs["olfaction"], drive
+            )
+        proprio_feat = self.proprio_proj(obs["proprioception"])
+        return torch.cat([vision_feat, memory_feat, proprio_feat], dim=-1)
 
     def forward(
         self,
@@ -216,23 +288,35 @@ class DrosophilaBrain(nn.Module):
         hidden: torch.Tensor,
         modulator: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        vision = obs["vision"]
-        olfaction = obs["olfaction"]
-        proprio = obs["proprioception"]
-
-        vision_feat = self.optic_lobe(vision)
-        memory_feat = self.mushroom_bodies(olfaction, modulator)
-        proprio_feat = self.proprio_proj(proprio)
-
-        features = torch.cat([vision_feat, memory_feat, proprio_feat], dim=-1)
+        features = self.features(obs, modulator=modulator)
         return self.central_complex(features, hidden)
+
+    def forward_with_memory(
+        self,
+        obs: Dict[str, torch.Tensor],
+        hidden: torch.Tensor,
+        drive: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Пересчёт с явно заданным состоянием ассоциативной памяти."""
+        features = self.features(obs, drive=drive)
+        return self.central_complex(features, hidden)
+
+    def value_estimate(
+        self, obs: Dict[str, torch.Tensor], hidden: torch.Tensor
+    ) -> torch.Tensor:
+        """Оценка состояния без изменения Hebbian-памяти (для бутстрапа GAE)."""
+        drive = self.mushroom_bodies.read_drive(obs["olfaction"])
+        _, _, value, _ = self.forward_with_memory(obs, hidden, drive)
+        return value
 
     # ------------------------------------------------------------------ #
     #  Утилиты для обучения
     # ------------------------------------------------------------------ #
 
     @staticmethod
-    def distribution(mu: torch.Tensor, log_std: torch.Tensor) -> torch.distributions.Normal:
+    def distribution(
+        mu: torch.Tensor, log_std: torch.Tensor
+    ) -> torch.distributions.Normal:
         return torch.distributions.Normal(mu, log_std.exp())
 
     @staticmethod
@@ -253,16 +337,23 @@ class DrosophilaBrain(nn.Module):
         hidden: torch.Tensor,
         modulator: torch.Tensor,
         deterministic: bool = False,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> Tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+    ]:
         """
-        Сэмплирование действия с возвратом скрытого состояния.
+        Сэмплирование действия с возвратом скрытого состояния и драйва памяти.
 
-        Returns: action, log_prob, value, hidden, mu
+        Returns: action, log_prob, value, hidden, mu, drive
         """
-        mu, log_std, value, hidden = self.forward(obs, hidden, modulator)
+        vision_feat = self.optic_lobe(obs["vision"])
+        memory_feat, drive = self.mushroom_bodies(obs["olfaction"], modulator)
+        proprio_feat = self.proprio_proj(obs["proprioception"])
+        features = torch.cat([vision_feat, memory_feat, proprio_feat], dim=-1)
+        mu, log_std, value, hidden = self.central_complex(features, hidden)
+
         if deterministic:
             action = mu
         else:
             action = DrosophilaBrain.distribution(mu, log_std).sample()
         log_prob, _ = DrosophilaBrain.evaluate_actions(mu, log_std, action)
-        return action, log_prob, value, hidden, mu
+        return action, log_prob, value, hidden, mu, drive
